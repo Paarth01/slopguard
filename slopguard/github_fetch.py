@@ -11,8 +11,9 @@ infrastructure). To avoid that:
   -- validated against a narrow character allowlist -- are used to build
   a new URL against a hardcoded host (codeload.github.com).
 - Only http(s)://github.com/... URLs are accepted as input.
-- Redirects are not followed to arbitrary hosts (requests' default zip
-  download from codeload.github.com does not redirect off-host).
+- Redirects are never followed (allow_redirects=False), so the only host
+  ever contacted is codeload.github.com.
+- The download is streamed and aborted once it passes MAX_DOWNLOAD_BYTES.
 """
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ from typing import Optional
 import requests
 
 CODELOAD_URL = "https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{ref}"
+
+# Matches the API's uncompressed-size limit: a bigger archive would be
+# rejected after download anyway.
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 
 # Deliberately narrow: GitHub owner/repo names are alphanumeric plus
 # hyphen/underscore/dot. Anything outside this is rejected outright
@@ -78,12 +83,23 @@ def fetch_repo_zip(url: str, timeout: float = 20.0) -> bytes:
     for ref in candidates:
         fetch_url = CODELOAD_URL.format(owner=owner, repo=repo, ref=ref)
         try:
-            resp = requests.get(fetch_url, timeout=timeout)
+            with requests.get(
+                fetch_url, timeout=timeout, allow_redirects=False, stream=True
+            ) as resp:
+                if resp.status_code != 200:
+                    last_status = resp.status_code
+                    continue
+                data = bytearray()
+                for chunk in resp.iter_content(chunk_size=64 * 1024):
+                    data += chunk
+                    if len(data) > MAX_DOWNLOAD_BYTES:
+                        raise RepoFetchError(
+                            f"{owner}/{repo} archive exceeds "
+                            f"{MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit."
+                        )
+                return bytes(data)
         except requests.RequestException as e:
             raise RepoFetchError(f"Network error fetching {owner}/{repo}: {e}") from e
-        if resp.status_code == 200:
-            return resp.content
-        last_status = resp.status_code
 
     raise RepoFetchError(
         f"Could not fetch {owner}/{repo} (tried: {', '.join(candidates)}, "
