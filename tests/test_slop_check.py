@@ -159,3 +159,12 @@ def test_finding_for_recently_published_package_is_low():
     assert finding is not None
     assert finding.severity.value == "low"
     assert finding.rule_id == "recently-published-package"
+
+
+def test_cache_path_honours_slopguard_cache_dir(monkeypatch, tmp_path):
+    from slopguard.slop_check import _cache_path
+
+    monkeypatch.delenv("SLOPGUARD_CACHE_DIR", raising=False)
+    assert str(_cache_path()) == ".slopguard_cache.json"  # default unchanged
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    assert _cache_path() == tmp_path / ".slopguard_cache.json"

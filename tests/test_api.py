@@ -2,9 +2,10 @@ import io
 import zipfile
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
-from slopguard.api import app
+from slopguard.api import MAX_UNCOMPRESSED_BYTES, MAX_UPLOAD_BYTES, MAX_ZIP_MEMBERS, app
 
 client = TestClient(app)
 
@@ -125,3 +126,50 @@ def test_scan_repo_handles_fetch_failure(mock_fetch):
     r = client.post("/scan-repo", json={"repo_url": "https://github.com/some/nonexistent"})
     assert r.status_code == 502
     assert "error" in r.json()
+
+
+@patch("slopguard.api.MAX_UPLOAD_BYTES", 1024)
+def test_scan_rejects_oversized_upload():
+    big = io.BytesIO(b"x" * 2048)
+    r = client.post("/scan", files={"file": ("big.zip", big, "application/zip")})
+    assert r.status_code == 413
+    assert "error" in r.json()
+
+
+def test_scan_rejects_zip_bomb_by_declared_size():
+    # Highly compressible: tiny upload, expands past the uncompressed limit.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bomb.txt", b"\0" * (MAX_UNCOMPRESSED_BYTES + 1))
+    assert buf.tell() < MAX_UPLOAD_BYTES
+    buf.seek(0)
+    r = client.post("/scan", files={"file": ("bomb.zip", buf, "application/zip")})
+    assert r.status_code == 413
+
+
+def test_scan_rejects_too_many_members():
+    zip_buf = _make_zip({f"f{i}.txt": "" for i in range(MAX_ZIP_MEMBERS + 1)})
+    r = client.post("/scan", files={"file": ("many.zip", zip_buf, "application/zip")})
+    assert r.status_code == 413
+
+
+def test_scan_rejects_duplicate_member_names():
+    # extractall() resolves a name to its last entry, so n duplicates of one
+    # large entry would be decompressed n times while counted once.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for _ in range(5):
+            zf.writestr("same.txt", "")
+        zf.writestr("same.txt", b"\0" * 1024)
+    buf.seek(0)
+    r = client.post("/scan", files={"file": ("dup.zip", buf, "application/zip")})
+    assert r.status_code == 400
+    assert "duplicate" in r.json()["error"]
+
+
+@pytest.mark.parametrize("name", ["../evil.py", "/abs.py", "a/../../evil.py", "C:/evil.py"])
+def test_scan_rejects_unsafe_member_paths(name):
+    zip_buf = _make_zip({name: "x = 1\n"})
+    r = client.post("/scan", files={"file": ("evil.zip", zip_buf, "application/zip")})
+    assert r.status_code == 400
+    assert "unsafe path" in r.json()["error"]

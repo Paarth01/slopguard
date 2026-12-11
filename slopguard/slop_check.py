@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -151,7 +152,9 @@ _IMPORT_NAME_TO_PYPI_NAME = {
 
 
 def _cache_path() -> Path:
-    return Path(".slopguard_cache.json")
+    # SLOPGUARD_CACHE_DIR lets the container keep its cache in a directory the
+    # non-root user owns; the default (current directory) is unchanged.
+    return Path(os.environ.get("SLOPGUARD_CACHE_DIR", ".")) / ".slopguard_cache.json"
 
 
 def _load_cache() -> dict:

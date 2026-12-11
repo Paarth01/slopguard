@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import tempfile
 import zipfile
 from pathlib import Path
@@ -26,6 +27,20 @@ app = FastAPI(
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 
+# Abuse limits for archives we unpack. /scan is public, so without these a
+# small zip bomb or a many-member archive could exhaust disk/CPU.
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_ZIP_MEMBERS = 2000
+MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+
+
+class ArchiveRejected(ValueError):
+    """Archive exceeds a safety limit or contains an unsafe member path."""
+
+    def __init__(self, message: str, status_code: int = 413) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
@@ -39,11 +54,30 @@ def health() -> dict:
 
 def _extract_zip_bytes(zip_bytes: bytes, extract_dir: Path) -> None:
     """Blocking file I/O, run off the event loop via asyncio.to_thread."""
-    zip_path = extract_dir.parent / "upload.zip"
-    with open(zip_path, "wb") as f:
-        f.write(zip_bytes)
-    with zipfile.ZipFile(zip_path) as zf:
-        zf.extractall(extract_dir)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        members = zf.infolist()
+        if len(members) > MAX_ZIP_MEMBERS:
+            raise ArchiveRejected(f"archive has more than {MAX_ZIP_MEMBERS} entries")
+        # Duplicate names would let extractall() (which works by name and
+        # resolves each one to the *last* entry) decompress one large entry
+        # many times while the declared total below counts it once.
+        names = [m.filename for m in members]
+        if len(set(names)) != len(names):
+            raise ArchiveRejected("duplicate member names in archive", 400)
+        # zipfile stops each member's output at its declared file_size (and
+        # the CRC check then fails). With unique names and every entry
+        # extracted exactly once (below), the declared total bounds the work.
+        if sum(m.file_size for m in members) > MAX_UNCOMPRESSED_BYTES:
+            raise ArchiveRejected(
+                f"archive expands to more than {MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MB"
+            )
+        for m in members:
+            # Absolute ("/x"), drive ("C:x") or parent-traversal ("../x") names.
+            parts = m.filename.replace("\\", "/").split("/")
+            if parts[0] == "" or ":" in parts[0] or ".." in parts:
+                raise ArchiveRejected(f"unsafe path in archive: {m.filename!r}", 400)
+        for m in members:
+            zf.extract(m, extract_dir)
 
 
 async def _scan_zip_bytes(zip_bytes: bytes, exclude_arg: str, result_target: str) -> ScanResult:
@@ -71,11 +105,20 @@ async def scan_upload(
     exclude: optional comma-separated paths to exclude, same syntax as the
     CLI's --exclude flag (e.g. "tests,dist/*").
     """
-    zip_bytes = await file.read()
+    # Read at most one byte past the limit so an oversized upload is never
+    # pulled into memory in full.
+    zip_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(zip_bytes) > MAX_UPLOAD_BYTES:
+        return JSONResponse(
+            status_code=413,
+            content={"error": f"upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit"},
+        )
     try:
         return await _scan_zip_bytes(zip_bytes, exclude, file.filename or "uploaded-archive")
     except zipfile.BadZipFile:
         return JSONResponse(status_code=400, content={"error": "not a valid zip file"})
+    except ArchiveRejected as e:
+        return JSONResponse(status_code=e.status_code, content={"error": str(e)})
 
 
 class RepoScanRequest(BaseModel):
@@ -109,3 +152,5 @@ async def scan_repo(body: RepoScanRequest) -> ScanResult:
         return JSONResponse(
             status_code=502, content={"error": "GitHub returned an unreadable archive"}
         )
+    except ArchiveRejected as e:
+        return JSONResponse(status_code=e.status_code, content={"error": str(e)})
