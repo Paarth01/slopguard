@@ -3,6 +3,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   slopguard:
     runs-on: ubuntu-latest
@@ -16,5 +19,8 @@ jobs:
         with:
           path: .
           fail-on: critical
+          # tests/fixtures holds deliberately vulnerable samples for the unit
+          # tests; scanning them would fail every PR. Everything else still gates.
+          exclude: "tests/fixtures/*"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
