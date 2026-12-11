@@ -58,8 +58,15 @@ def _extract_zip_bytes(zip_bytes: bytes, extract_dir: Path) -> None:
         members = zf.infolist()
         if len(members) > MAX_ZIP_MEMBERS:
             raise ArchiveRejected(f"archive has more than {MAX_ZIP_MEMBERS} entries")
+        # Duplicate names would let extractall() (which works by name and
+        # resolves each one to the *last* entry) decompress one large entry
+        # many times while the declared total below counts it once.
+        names = [m.filename for m in members]
+        if len(set(names)) != len(names):
+            raise ArchiveRejected("duplicate member names in archive", 400)
         # zipfile stops each member's output at its declared file_size (and
-        # the CRC check then fails), so the declared total is a real bound.
+        # the CRC check then fails). With unique names and every entry
+        # extracted exactly once (below), the declared total bounds the work.
         if sum(m.file_size for m in members) > MAX_UNCOMPRESSED_BYTES:
             raise ArchiveRejected(
                 f"archive expands to more than {MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MB"
@@ -69,7 +76,8 @@ def _extract_zip_bytes(zip_bytes: bytes, extract_dir: Path) -> None:
             parts = m.filename.replace("\\", "/").split("/")
             if parts[0] == "" or ":" in parts[0] or ".." in parts:
                 raise ArchiveRejected(f"unsafe path in archive: {m.filename!r}", 400)
-        zf.extractall(extract_dir)
+        for m in members:
+            zf.extract(m, extract_dir)
 
 
 async def _scan_zip_bytes(zip_bytes: bytes, exclude_arg: str, result_target: str) -> ScanResult:

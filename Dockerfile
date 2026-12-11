@@ -11,11 +11,16 @@ COPY README.md .
 RUN pip install --no-cache-dir -e .
 
 # Run as an unprivileged user. UID 1001 matches the runner user on
-# GitHub-hosted runners, so the GitHub Action can still read (and write
-# its registry cache into) the mounted /github/workspace; reports go to
-# /tmp. Caveat: on self-hosted runners whose workspace is owned by a
+# GitHub-hosted runners, so the GitHub Action can still read the mounted
+# /github/workspace; reports go to /tmp. The registry cache lives in a
+# directory the user owns (application code stays root-owned), so it is
+# written in both the API and the Action and never lands in the scanned
+# checkout. Caveat: on self-hosted runners whose workspace is owned by a
 # different UID, the checkout must be world-readable for the scan to work.
-RUN useradd --uid 1001 --no-create-home --shell /usr/sbin/nologin slopguard
+RUN useradd --uid 1001 --no-create-home --shell /usr/sbin/nologin slopguard \
+    && mkdir -p /var/cache/slopguard \
+    && chown slopguard:slopguard /var/cache/slopguard
+ENV SLOPGUARD_CACHE_DIR=/var/cache/slopguard
 USER slopguard
 
 EXPOSE 8000

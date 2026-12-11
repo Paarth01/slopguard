@@ -153,6 +153,20 @@ def test_scan_rejects_too_many_members():
     assert r.status_code == 413
 
 
+def test_scan_rejects_duplicate_member_names():
+    # extractall() resolves a name to its last entry, so n duplicates of one
+    # large entry would be decompressed n times while counted once.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for _ in range(5):
+            zf.writestr("same.txt", "")
+        zf.writestr("same.txt", b"\0" * 1024)
+    buf.seek(0)
+    r = client.post("/scan", files={"file": ("dup.zip", buf, "application/zip")})
+    assert r.status_code == 400
+    assert "duplicate" in r.json()["error"]
+
+
 @pytest.mark.parametrize("name", ["../evil.py", "/abs.py", "a/../../evil.py", "C:/evil.py"])
 def test_scan_rejects_unsafe_member_paths(name):
     zip_buf = _make_zip({name: "x = 1\n"})
