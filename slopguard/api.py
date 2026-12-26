@@ -89,7 +89,11 @@ async def _scan_zip_bytes(zip_bytes: bytes, exclude_arg: str, result_target: str
 
         await asyncio.to_thread(_extract_zip_bytes, zip_bytes, extract_dir)
 
-        result = run_scan(str(extract_dir), exclude=parse_exclude_arg(exclude_arg))
+        # run_scan is synchronous and makes blocking registry calls; running it on the
+        # event loop would stall every other request until this scan finished.
+        result = await asyncio.to_thread(
+            run_scan, str(extract_dir), exclude=parse_exclude_arg(exclude_arg)
+        )
         result.target = result_target
         return result
 

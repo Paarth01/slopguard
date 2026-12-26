@@ -45,6 +45,40 @@ def test_scan_clean_zip_has_no_findings():
     assert r.json()["findings"] == []
 
 
+def test_scan_runs_off_the_event_loop(monkeypatch):
+    # run_scan blocks on registry HTTP calls; if it ran on the event loop, one scan would
+    # stall every other request. It must run in a worker thread with no running loop.
+    import asyncio
+
+    import slopguard.api as api
+
+    seen = {}
+    real_run_scan = api.run_scan
+
+    def spy(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            seen["on_event_loop"] = True
+        except RuntimeError:
+            seen["on_event_loop"] = False
+        return real_run_scan(*args, **kwargs)
+
+    monkeypatch.setattr(api, "run_scan", spy)
+    zip_buf = _make_zip({"clean.py": "x = 1\n"})
+    r = client.post("/scan", files={"file": ("clean.zip", zip_buf, "application/zip")})
+    assert r.status_code == 200
+    assert seen == {"on_event_loop": False}
+
+
+def test_cache_save_is_atomic_and_leaves_no_temp_files(monkeypatch, tmp_path):
+    from slopguard.slop_check import _load_cache, _save_cache
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    _save_cache({"pypi:requests": {"exists": True, "age_days": 5000}})
+    assert _load_cache() == {"pypi:requests": {"exists": True, "age_days": 5000}}
+    assert [p.name for p in tmp_path.iterdir()] == [".slopguard_cache.json"]
+
+
 def test_scan_rejects_bad_zip():
     bad = io.BytesIO(b"not a zip file")
     r = client.post("/scan", files={"file": ("bad.zip", bad, "application/zip")})

@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -168,8 +169,14 @@ def _load_cache() -> dict:
 
 
 def _save_cache(cache: dict) -> None:
+    # The API runs scans in worker threads, so two scans can save at once. Write to a
+    # private temp file and atomically replace the cache, so readers never see a half-written
+    # file (a lost update just means one more registry lookup later).
+    path = _cache_path()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with contextlib.suppress(OSError):
-        _cache_path().write_text(json.dumps(cache, indent=2))
+        tmp.write_text(json.dumps(cache, indent=2))
+        os.replace(tmp, path)
 
 
 def extract_python_imports(content: str) -> list[str]:
