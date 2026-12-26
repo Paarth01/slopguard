@@ -229,7 +229,8 @@ def test_registry_outage_fails_open_and_is_not_cached(monkeypatch, tmp_path):
         raise RegistryUnavailable("pypi unreachable")
 
     monkeypatch.setattr("slopguard.slop_check.check_pypi_package", down)
-    assert _scan_one_import("maybe_fake_pkg") == []  # fail open: no finding
+    # fail open: no hallucination finding, but the gap is reported
+    assert [f.rule_id for f in _scan_one_import("maybe_fake_pkg")] == ["registry-unavailable"]
     assert "pypi:maybe_fake_pkg" not in _load_cache()  # ...and ask again next time
 
 
@@ -272,8 +273,85 @@ def test_failed_lookup_is_not_retried_within_the_same_scan(monkeypatch, tmp_path
         FileToScan(path=f"m{i}.py", content="import requests\n", language="python")
         for i in range(5)
     ]
-    assert check_files_for_hallucinations(files) == []
+    findings = check_files_for_hallucinations(files)
+    assert [f.rule_id for f in findings] == ["registry-unavailable"]
     assert calls == ["requests"]
 
     check_files_for_hallucinations(files[:1])  # a new scan asks the registry again
     assert calls == ["requests", "requests"]
+
+
+
+def _outage(monkeypatch, *, network, ecosystems=("pypi",), npm_missing=()):
+    """Fake registries: listed ecosystems fail; npm answers 'missing' for npm_missing."""
+    from slopguard.slop_check import RegistryUnavailable
+
+    calls = []
+
+    def make(ecosystem):
+        def check(name):
+            calls.append(f"{ecosystem}:{name}")
+            if ecosystem in ecosystems:
+                raise RegistryUnavailable(f"{ecosystem} down", network=network)
+            return (name not in npm_missing), 5000
+
+        return check
+
+    monkeypatch.setattr("slopguard.slop_check.check_pypi_package", make("pypi"))
+    monkeypatch.setattr("slopguard.slop_check.check_npm_package", make("npm"))
+    return calls
+
+
+def test_pypi_outage_does_not_stop_npm_checks(monkeypatch, tmp_path):
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    calls = _outage(monkeypatch, network=True, npm_missing={"colorz"})
+    files = [
+        FileToScan(path="a.py", content="import colorz\n", language="python"),
+        FileToScan(path="b.js", content="import c from 'colorz';\n", language="javascript"),
+    ]
+    findings = check_files_for_hallucinations(files)
+    assert calls == ["pypi:colorz", "npm:colorz"]
+    assert sorted((f.file, f.rule_id) for f in findings) == [
+        ("a.py", "registry-unavailable"),
+        ("b.js", "dependency-hallucination"),
+    ]
+
+
+def test_network_outage_costs_one_lookup_per_ecosystem(monkeypatch, tmp_path):
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    calls = _outage(monkeypatch, network=True)
+    files = [
+        FileToScan(path=f"m{i}.py", content=f"import pkg{i}\nimport yaml\n", language="python")
+        for i in range(4)
+    ]
+    findings = check_files_for_hallucinations(files)
+    assert calls == ["pypi:pkg0"]  # the first timeout marks PyPI down for this scan
+    (info,) = findings
+    assert info.rule_id == "registry-unavailable" and info.severity.value == "info"
+    assert "5 package(s)" in info.explanation  # pkg0-3 and yaml
+
+
+def test_non_network_failure_is_memoised_per_package_including_aliases(monkeypatch, tmp_path):
+    # A 5xx for one package must not stop other lookups; aliased imports (yaml -> PyYAML)
+    # share one memo entry.
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    calls = _outage(monkeypatch, network=False)
+    files = [
+        FileToScan(path=f"m{i}.py", content="import yaml\nimport requests\n", language="python")
+        for i in range(3)
+    ]
+    check_files_for_hallucinations(files)
+    assert sorted(calls) == ["pypi:PyYAML", "pypi:requests"]  # once each, not once per file
+
+
+def test_expired_entry_is_used_when_the_registry_is_down(monkeypatch, tmp_path):
+    import time
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    _write_cache(
+        tmp_path,
+        {"pypi:fastjsonx": {"exists": False, "age_days": None, "checked_at": time.time() - 7 * 86400}},
+    )
+    _outage(monkeypatch, network=True)
+    findings = _scan_one_import("fastjsonx")
+    assert [f.rule_id for f in findings] == ["dependency-hallucination"]  # stale beats nothing
