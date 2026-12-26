@@ -92,7 +92,7 @@ def build_comment_body(report: dict) -> str:
 
     lines.append("")
     lines.append(
-        "_Posted automatically by [SlopGuard](https://github.com/) — a security scanner for AI-generated code._"
+        "_Posted automatically by [SlopGuard](https://github.com/Paarth01/slopguard) — a security scanner for AI-generated code._"
     )
     return "\n".join(lines)
 

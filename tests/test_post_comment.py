@@ -28,6 +28,8 @@ def test_build_comment_body_with_findings():
     assert "Hardcoded secret" in body
     assert "app.py:10" in body
     assert "`app.py`" in body  # the line-less finding shouldn't get a bogus ":None"
+    # The footer must link to the project, not a placeholder.
+    assert "[SlopGuard](https://github.com/Paarth01/slopguard)" in body
 
 
 def test_build_comment_body_caps_table_rows():

@@ -21,16 +21,33 @@ import json
 import os
 import re
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
 
 from slopguard.models import Finding, Severity
-from slopguard.static_scan import FileToScan
+from slopguard.static_scan import FileToScan, safe_parse
 
 PYPI_URL = "https://pypi.org/pypi/{name}/json"
 NPM_URL = "https://registry.npmjs.org/{name}"
+
+# Cached registry answers are trusted for a day. Without an expiry, a "recently published"
+# flag never cleared, and a name that did not exist when first checked but was registered
+# later (possibly by a slopsquatter) stayed "missing" forever.
+_CACHE_TTL_SECONDS = 24 * 60 * 60
+
+
+class RegistryUnavailable(Exception):
+    """The registry gave no definite answer (network error, unexpected status, bad JSON)."""
+
+    def __init__(self, message: str, network: bool = False) -> None:
+        super().__init__(message)
+        # True for timeouts / connection errors: the whole registry is likely unreachable,
+        # not just this package.
+        self.network = network
+
 
 # Standard library / built-in modules should never be looked up.
 # sys.stdlib_module_names (Python 3.10+) gives the full, accurate list --
@@ -168,16 +185,24 @@ def _load_cache() -> dict:
 
 
 def _save_cache(cache: dict) -> None:
+    # The API runs scans in worker threads, so two scans can save at once. Write to a
+    # private temp file and atomically replace the cache, so readers never see a half-written
+    # file (a lost update just means one more registry lookup later).
+    path = _cache_path()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with contextlib.suppress(OSError):
-        _cache_path().write_text(json.dumps(cache, indent=2))
+        try:
+            tmp.write_text(json.dumps(cache, indent=2))
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)  # no-op after a successful replace
 
 
 def extract_python_imports(content: str) -> list[str]:
     """Top-level package names imported in a Python file (via ast, no false positives)."""
     names: set[str] = set()
-    try:
-        tree = ast.parse(content)
-    except SyntaxError:
+    tree = safe_parse(content)
+    if tree is None:
         return []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -251,15 +276,15 @@ def extract_js_imports(content: str) -> list[str]:
 
 
 def check_pypi_package(name: str, timeout: float = 5.0) -> tuple[bool, int | None]:
-    """Returns (exists, age_in_days_or_None)."""
+    """Returns (exists, age_in_days_or_None); raises RegistryUnavailable if PyPI can't answer."""
     try:
         resp = requests.get(PYPI_URL.format(name=name), timeout=timeout)
-    except requests.RequestException:
-        return True, None
+    except requests.RequestException as e:
+        raise RegistryUnavailable(f"pypi lookup failed for {name!r}", network=True) from e
     if resp.status_code == 404:
         return False, None
     if resp.status_code != 200:
-        return True, None
+        raise RegistryUnavailable(f"pypi returned {resp.status_code} for {name!r}")
     try:
         data = resp.json()
         releases = data.get("releases", {})
@@ -275,19 +300,20 @@ def check_pypi_package(name: str, timeout: float = 5.0) -> tuple[bool, int | Non
             age_days = (datetime.now(timezone.utc) - earliest).days
             return True, age_days
         return True, None
-    except (ValueError, KeyError):
-        return True, None
+    except (ValueError, KeyError) as e:
+        raise RegistryUnavailable(f"unreadable pypi response for {name!r}") from e
 
 
 def check_npm_package(name: str, timeout: float = 5.0) -> tuple[bool, int | None]:
+    """Returns (exists, age_in_days_or_None); raises RegistryUnavailable if npm can't answer."""
     try:
         resp = requests.get(NPM_URL.format(name=name), timeout=timeout)
-    except requests.RequestException:
-        return True, None
+    except requests.RequestException as e:
+        raise RegistryUnavailable(f"npm lookup failed for {name!r}", network=True) from e
     if resp.status_code == 404:
         return False, None
     if resp.status_code != 200:
-        return True, None
+        raise RegistryUnavailable(f"npm returned {resp.status_code} for {name!r}")
     try:
         data = resp.json()
         created = data.get("time", {}).get("created")
@@ -296,8 +322,8 @@ def check_npm_package(name: str, timeout: float = 5.0) -> tuple[bool, int | None
             age_days = (datetime.now(timezone.utc) - dt).days
             return True, age_days
         return True, None
-    except (ValueError, KeyError):
-        return True, None
+    except (ValueError, KeyError) as e:
+        raise RegistryUnavailable(f"unreadable npm response for {name!r}") from e
 
 
 def _finding_for(
@@ -356,8 +382,15 @@ def _local_module_names(files: list[FileToScan]) -> set[str]:
 
 def check_files_for_hallucinations(files: list[FileToScan]) -> list[Finding]:
     cache = _load_cache()
+    now = datetime.now(timezone.utc).timestamp()
     findings: list[Finding] = []
     local_names = _local_module_names(files)
+    # Scan-local outage state (never persisted, so the next scan asks the registry again):
+    # keys whose lookup failed, and ecosystems whose registry was unreachable. A full outage
+    # therefore costs one timeout per ecosystem, not one per package or per importing file.
+    unavailable: set[str] = set()
+    down: set[str] = set()
+    unchecked: dict[str, tuple[str, set[str]]] = {}  # ecosystem -> (first file, packages)
 
     for file in files:
         if file.language == "python":
@@ -375,20 +408,67 @@ def check_files_for_hallucinations(files: list[FileToScan]) -> list[Finding]:
                 _IMPORT_NAME_TO_PYPI_NAME.get(package, package) if ecosystem == "pypi" else package
             )
             cache_key = f"{ecosystem}:{lookup_name}"
-            if cache_key in cache:
-                exists, age_days = cache[cache_key]["exists"], cache[cache_key]["age_days"]
+            entry = cache.get(cache_key)
+            # Entries without checked_at (older cache format) count as expired.
+            if entry and now - entry.get("checked_at", 0) < _CACHE_TTL_SECONDS:
+                exists, age_days = entry["exists"], entry["age_days"]
             else:
-                if ecosystem == "pypi":
-                    exists, age_days = check_pypi_package(lookup_name)
+                answer = None
+                if cache_key not in unavailable and ecosystem not in down:
+                    check = check_pypi_package if ecosystem == "pypi" else check_npm_package
+                    try:
+                        answer = check(lookup_name)
+                    except RegistryUnavailable as e:
+                        unavailable.add(cache_key)
+                        if e.network:
+                            down.add(ecosystem)
+                    else:
+                        cache[cache_key] = {
+                            "exists": answer[0],
+                            "age_days": answer[1],
+                            "checked_at": now,
+                        }
+                if answer is not None:
+                    exists, age_days = answer
+                elif entry and entry.get("checked_at") is not None:
+                    # Stale-if-error: an expired answer beats no answer during an outage. Its
+                    # age has grown since it was checked; without that, a package would be
+                    # reported as "recently published" forever during an outage. Entries
+                    # without checked_at predate this format (and older versions cached
+                    # registry failures as "exists"), so they are reported as unchecked.
+                    exists, age_days = entry["exists"], entry["age_days"]
+                    if age_days is not None:
+                        age_days += int((now - entry["checked_at"]) // 86400)
                 else:
-                    exists, age_days = check_npm_package(lookup_name)
-                cache[cache_key] = {"exists": exists, "age_days": age_days}
+                    # Fail open (don't flag what we couldn't check), but report it below so
+                    # an outage never reads as a clean result.
+                    exists, age_days = True, None
+                    unchecked.setdefault(ecosystem, (file.path, set()))[1].add(package)
 
             # Report using the name actually seen in the import statement,
             # even though the lookup used the aliased PyPI name.
             finding = _finding_for(file.path, package, ecosystem, exists, age_days)
             if finding:
                 findings.append(finding)
+
+    for ecosystem, (first_file, names) in sorted(unchecked.items()):
+        shown = ", ".join(sorted(names)[:10]) + (", ..." if len(names) > 10 else "")
+        findings.append(
+            Finding(
+                id=f"slop-registry-unavailable-{ecosystem}",
+                source="slop_check",
+                severity=Severity.INFO,
+                file=first_file,
+                line=None,
+                title=f"Dependency check incomplete: {ecosystem} registry unavailable",
+                explanation=(
+                    f"{len(names)} package(s) could not be checked against {ecosystem} and were "
+                    f"not flagged ({shown}). Re-run the scan when the registry is reachable."
+                ),
+                confidence=1.0,
+                rule_id="registry-unavailable",
+            )
+        )
 
     _save_cache(cache)
     return findings

@@ -68,7 +68,7 @@ def collect_files(root: str, exclude: list[str] | None = None) -> list[FileToSca
         if exclude and _is_excluded(rel, exclude):
             continue
         try:
-            content = path.read_text(encoding="utf-8")
+            content = path.read_text(encoding="utf-8-sig")  # drops a leading BOM
         except (UnicodeDecodeError, OSError):
             continue
         files.append(
