@@ -425,3 +425,59 @@ def test_unparseable_deep_files_do_not_crash_the_full_scan(tmp_path, monkeypatch
     assert [(f.file, f.rule_id) for f in result.findings if f.rule_id == "pickle-loads"] == [
         ("app.py", "pickle-loads")
     ]
+
+
+def _chain(first, n, use):
+    return "import pickle\n" + first + "".join(f"x{i} = x{i - 1}\n" for i in range(1, n + 1)) + use
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_lines"),
+    [
+        pytest.param(  # nonlocal write two levels down binds in A, not B
+            "import json\nimport pickle\ndef A(data):\n    loader = json.loads\n    def B():\n"
+            "        def C():\n            nonlocal loader\n            loader = pickle.loads\n"
+            "        C()\n    B()\n    loader(data)\n",
+            [11],
+            id="nonlocal-owner-bound-before",
+        ),
+        pytest.param(
+            "import pickle\ndef A(data):\n    def B():\n        def C():\n            nonlocal loader\n"
+            "            loader = pickle.loads\n        C()\n    loader = None\n    B()\n    loader(data)\n",
+            [10],
+            id="nonlocal-owner-bound-after",
+        ),
+        pytest.param("from ray.cloudpickle import loads\nloads(data)\n", [2], id="from-dotted-loader"),
+        pytest.param("from ray import cloudpickle\ncloudpickle.loads(data)\n", [2], id="from-submodule"),
+        pytest.param(
+            "import joblib as pickle\nimport pickle\npickle.loads(data)\n", [3], id="joined-loader-sets"
+        ),
+        pytest.param(
+            "import pickle\ndef outer():\n    import json as pickle\n    def inner(data):\n"
+            "        global pickle\n        return pickle.loads(data)\n    return inner\n",
+            [6],
+            id="global-skips-enclosing-function",
+        ),
+        pytest.param(
+            "import pickle as p; loader = p.loads\nloader(data)\n", [2], id="same-line-bindings"
+        ),
+        pytest.param(
+            "import pickle\na = None\ndef init_a():\n    global a\n    a = b\ndef init_b():\n"
+            "    global b\n    b = a\nb = pickle.loads\ninit_a()\na(data)\nb(data)\n",
+            [11, 12],
+            id="cycle-through-globals",
+        ),
+        pytest.param("import cPickle\ncPickle.loads(data)\n", [2], id="prefilter-cpickle"),
+        pytest.param('cp = __import__("\\x70ickle")\ncp.loads(data)\n', [2], id="prefilter-escaped"),
+        pytest.param("import json\nobj = json.loads(s)\n", [], id="prefilter-plain-json"),
+        pytest.param(  # long flat chains: no recursion, so no RecursionError
+            _chain("x0 = pickle.loads\n", 1500, "x1500(data)\n"), [1503], id="long-loader-chain"
+        ),
+        pytest.param(
+            _chain("x0 = pickle\n", 1500, "x1500.loads(data)\n"), [1503], id="long-module-chain"
+        ),
+        pytest.param(_chain("x0 = 0\n", 1500, "print(x1500)\n"), [], id="long-plain-chain"),
+    ],
+)
+def test_pickle_rule_coderabbit_round_three(code, expected_lines):
+    assert _pickle_lines(code) == expected_lines
