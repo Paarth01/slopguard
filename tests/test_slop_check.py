@@ -168,3 +168,89 @@ def test_cache_path_honours_slopguard_cache_dir(monkeypatch, tmp_path):
     assert str(_cache_path()) == ".slopguard_cache.json"  # default unchanged
     monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
     assert _cache_path() == tmp_path / ".slopguard_cache.json"
+
+
+# ---------------------------------------------------------------- registry cache
+def _scan_one_import(name):
+    return check_files_for_hallucinations(
+        [FileToScan(path="app.py", content=f"import {name}\n", language="python")]
+    )
+
+
+def _write_cache(tmp_path, entries):
+    import json
+
+    (tmp_path / ".slopguard_cache.json").write_text(json.dumps(entries))
+
+
+def test_fresh_cache_entry_skips_the_registry(monkeypatch, tmp_path):
+    import time
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    _write_cache(tmp_path, {"pypi:fresh_pkg": {"exists": False, "age_days": None, "checked_at": time.time()}})
+    monkeypatch.setattr(
+        "slopguard.slop_check.check_pypi_package",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("registry should not be called")),
+    )
+    assert [f.rule_id for f in _scan_one_import("fresh_pkg")] == ["dependency-hallucination"]
+
+
+def test_expired_and_legacy_cache_entries_are_rechecked(monkeypatch, tmp_path):
+    # A name that was missing a week ago may have been registered since (possibly by a
+    # slopsquatter); entries from the old format have no timestamp and count as expired.
+    import time
+
+    from slopguard.slop_check import _load_cache
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    _write_cache(
+        tmp_path,
+        {
+            "pypi:old_pkg": {"exists": False, "age_days": None, "checked_at": time.time() - 7 * 86400},
+            "pypi:legacy_pkg": {"exists": False, "age_days": None},
+        },
+    )
+    calls = []
+    monkeypatch.setattr(
+        "slopguard.slop_check.check_pypi_package", lambda name: calls.append(name) or (True, 3)
+    )
+    findings = _scan_one_import("old_pkg") + _scan_one_import("legacy_pkg")
+    assert calls == ["old_pkg", "legacy_pkg"]
+    assert {f.rule_id for f in findings} == {"recently-published-package"}
+    assert _load_cache()["pypi:old_pkg"]["exists"] is True
+
+
+def test_registry_outage_fails_open_and_is_not_cached(monkeypatch, tmp_path):
+    from slopguard.slop_check import RegistryUnavailable, _load_cache
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+
+    def down(_name):
+        raise RegistryUnavailable("pypi unreachable")
+
+    monkeypatch.setattr("slopguard.slop_check.check_pypi_package", down)
+    assert _scan_one_import("maybe_fake_pkg") == []  # fail open: no finding
+    assert "pypi:maybe_fake_pkg" not in _load_cache()  # ...and ask again next time
+
+
+def test_registry_errors_raise_instead_of_claiming_the_package_exists(monkeypatch):
+    import pytest
+    import requests
+
+    from slopguard.slop_check import RegistryUnavailable, check_npm_package, check_pypi_package
+
+    class _Resp:
+        status_code = 503
+
+    monkeypatch.setattr("slopguard.slop_check.requests.get", lambda *_a, **_k: _Resp())
+    with pytest.raises(RegistryUnavailable):
+        check_pypi_package("anything")
+    with pytest.raises(RegistryUnavailable):
+        check_npm_package("anything")
+
+    def boom(*_a, **_k):
+        raise requests.ConnectionError("no network")
+
+    monkeypatch.setattr("slopguard.slop_check.requests.get", boom)
+    with pytest.raises(RegistryUnavailable):
+        check_pypi_package("anything")

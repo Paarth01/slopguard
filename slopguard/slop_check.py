@@ -33,6 +33,16 @@ from slopguard.static_scan import FileToScan
 PYPI_URL = "https://pypi.org/pypi/{name}/json"
 NPM_URL = "https://registry.npmjs.org/{name}"
 
+# Cached registry answers are trusted for a day. Without an expiry, a "recently published"
+# flag never cleared, and a name that did not exist when first checked but was registered
+# later (possibly by a slopsquatter) stayed "missing" forever.
+_CACHE_TTL_SECONDS = 24 * 60 * 60
+
+
+class RegistryUnavailable(Exception):
+    """The registry gave no definite answer (network error, unexpected status, bad JSON)."""
+
+
 # Standard library / built-in modules should never be looked up.
 # sys.stdlib_module_names (Python 3.10+) gives the full, accurate list --
 # far more complete than a hand-maintained set. An earlier hand-picked list
@@ -258,15 +268,15 @@ def extract_js_imports(content: str) -> list[str]:
 
 
 def check_pypi_package(name: str, timeout: float = 5.0) -> tuple[bool, int | None]:
-    """Returns (exists, age_in_days_or_None)."""
+    """Returns (exists, age_in_days_or_None); raises RegistryUnavailable if PyPI can't answer."""
     try:
         resp = requests.get(PYPI_URL.format(name=name), timeout=timeout)
-    except requests.RequestException:
-        return True, None
+    except requests.RequestException as e:
+        raise RegistryUnavailable(f"pypi lookup failed for {name!r}") from e
     if resp.status_code == 404:
         return False, None
     if resp.status_code != 200:
-        return True, None
+        raise RegistryUnavailable(f"pypi returned {resp.status_code} for {name!r}")
     try:
         data = resp.json()
         releases = data.get("releases", {})
@@ -282,19 +292,20 @@ def check_pypi_package(name: str, timeout: float = 5.0) -> tuple[bool, int | Non
             age_days = (datetime.now(timezone.utc) - earliest).days
             return True, age_days
         return True, None
-    except (ValueError, KeyError):
-        return True, None
+    except (ValueError, KeyError) as e:
+        raise RegistryUnavailable(f"unreadable pypi response for {name!r}") from e
 
 
 def check_npm_package(name: str, timeout: float = 5.0) -> tuple[bool, int | None]:
+    """Returns (exists, age_in_days_or_None); raises RegistryUnavailable if npm can't answer."""
     try:
         resp = requests.get(NPM_URL.format(name=name), timeout=timeout)
-    except requests.RequestException:
-        return True, None
+    except requests.RequestException as e:
+        raise RegistryUnavailable(f"npm lookup failed for {name!r}") from e
     if resp.status_code == 404:
         return False, None
     if resp.status_code != 200:
-        return True, None
+        raise RegistryUnavailable(f"npm returned {resp.status_code} for {name!r}")
     try:
         data = resp.json()
         created = data.get("time", {}).get("created")
@@ -303,8 +314,8 @@ def check_npm_package(name: str, timeout: float = 5.0) -> tuple[bool, int | None
             age_days = (datetime.now(timezone.utc) - dt).days
             return True, age_days
         return True, None
-    except (ValueError, KeyError):
-        return True, None
+    except (ValueError, KeyError) as e:
+        raise RegistryUnavailable(f"unreadable npm response for {name!r}") from e
 
 
 def _finding_for(
@@ -363,6 +374,7 @@ def _local_module_names(files: list[FileToScan]) -> set[str]:
 
 def check_files_for_hallucinations(files: list[FileToScan]) -> list[Finding]:
     cache = _load_cache()
+    now = datetime.now(timezone.utc).timestamp()
     findings: list[Finding] = []
     local_names = _local_module_names(files)
 
@@ -382,14 +394,20 @@ def check_files_for_hallucinations(files: list[FileToScan]) -> list[Finding]:
                 _IMPORT_NAME_TO_PYPI_NAME.get(package, package) if ecosystem == "pypi" else package
             )
             cache_key = f"{ecosystem}:{lookup_name}"
-            if cache_key in cache:
-                exists, age_days = cache[cache_key]["exists"], cache[cache_key]["age_days"]
+            entry = cache.get(cache_key)
+            # Entries without checked_at (older cache format) count as expired.
+            if entry and now - entry.get("checked_at", 0) < _CACHE_TTL_SECONDS:
+                exists, age_days = entry["exists"], entry["age_days"]
             else:
-                if ecosystem == "pypi":
-                    exists, age_days = check_pypi_package(lookup_name)
+                check = check_pypi_package if ecosystem == "pypi" else check_npm_package
+                try:
+                    exists, age_days = check(lookup_name)
+                except RegistryUnavailable:
+                    # Fail open (don't flag a package we couldn't check), but don't cache the
+                    # non-answer: the next scan should ask the registry again.
+                    exists, age_days = True, None
                 else:
-                    exists, age_days = check_npm_package(lookup_name)
-                cache[cache_key] = {"exists": exists, "age_days": age_days}
+                    cache[cache_key] = {"exists": exists, "age_days": age_days, "checked_at": now}
 
             # Report using the name actually seen in the import statement,
             # even though the lookup used the aliased PyPI name.
