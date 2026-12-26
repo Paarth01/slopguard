@@ -33,7 +33,7 @@ SlopGuard runs three independent checks in one pass and merges their results int
 - **CI gating:** `--fail-on high` exits non-zero so a pipeline can block a merge.
 - **Hardened public API:** zip-bomb and zip-slip limits on uploads (size, member count, duplicate names, `..`/absolute paths). The GitHub fetch is SSRF-safe: a strict URL allowlist, a hard-coded `codeload` host, no redirects and a streamed size cap.
 - **Low-noise PR comments:** the Action updates its existing comment (found by an HTML marker) instead of posting a new one on every push.
-- **Tested and linted:** 112 tests (107 unit + 5 integration against real registries), with ruff and black in CI and a workflow that runs SlopGuard on its own PRs.
+- **Tested and linted:** 127 tests (122 unit + 5 integration against real registries), with ruff and black in CI and a workflow that runs SlopGuard on its own PRs.
 
 ## Tech stack
 
@@ -67,7 +67,7 @@ All entry points share the pydantic models in [`slopguard/models.py`](slopguard/
 |---|---|:-:|:-:|---|
 | `hardcoded-secret` | Critical | ✓ | ✓ | Secret-looking string literals assigned to key/token/password names |
 | `eval-on-input` | High | ✓ | ✓ | `eval()` / `exec()` |
-| `pickle-loads` | High | ✓ | | Unpickling untrusted data |
+| `pickle-loads` | High | ✓ | | `pickle.load`/`loads`, including aliases and `from pickle import …` |
 | `sql-string-concat` | High | ✓ | | SQL built with f-strings, `+` or `%` |
 | `unsafe-yaml-load` | High | ✓ | | `yaml.load()` without a safe loader |
 | `cors-allow-all` | Medium | ✓ | ✓ | `allow_origins=["*"]` |
@@ -140,7 +140,7 @@ The interactive API docs are at [`/docs`](https://slopguard-nhri.onrender.com/do
 ## Testing
 
 ```bash
-pytest -m "not integration"   # 107 tests, no network
+pytest -m "not integration"   # 122 tests, no network
 pytest -m integration          # 5 tests against real PyPI / npm / GitHub
 ```
 
@@ -174,7 +174,7 @@ slopguard/
 │                       # report, scanner, github_fetch, cli, api
 ├── action/             # entrypoint.sh, post_comment.py (PR comment upsert)
 ├── templates/          # Jinja2 HTML report
-├── tests/              # 112 tests + fixtures for every rule
+├── tests/              # 127 tests + fixtures for every rule
 ├── action.yml          # Action metadata (reuses the root Dockerfile)
 ├── Dockerfile          # one image for both the API and the Action
 └── render.yaml         # Render deploy blueprint
@@ -195,9 +195,8 @@ slopguard/
 
 - JS/TS rules are regex-based, so they can't tell code from string literals. A proper fix needs a JS parser.
 - The import→package alias table covers about 18 common cases, so expect occasional false positives.
-- Registry errors fail open (the package is treated as existing), and the lookup cache has no TTL yet.
-- `/scan` runs blocking registry lookups inside an async route. Moving them to `asyncio.to_thread` is the next fix.
-- `pickle-loads` misses `pickle.load` and `from pickle import loads`.
+- Registry errors fail open for that scan (the package is treated as existing); the non-answer isn't cached, and cached answers expire after 24 hours.
+- The intent check is CLI-only; the API doesn't expose it yet.
 - `missing-auth-decorator` is noisy on intentionally public routes, which is why it is Info severity.
 - Next: reproducible validation scripts with saved outputs, and precision/recall on a labelled set of real vs. invented package names.
 
