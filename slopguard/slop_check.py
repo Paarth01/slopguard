@@ -28,7 +28,7 @@ from pathlib import Path
 import requests
 
 from slopguard.models import Finding, Severity
-from slopguard.static_scan import FileToScan
+from slopguard.static_scan import FileToScan, safe_parse
 
 PYPI_URL = "https://pypi.org/pypi/{name}/json"
 NPM_URL = "https://registry.npmjs.org/{name}"
@@ -191,16 +191,18 @@ def _save_cache(cache: dict) -> None:
     path = _cache_path()
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with contextlib.suppress(OSError):
-        tmp.write_text(json.dumps(cache, indent=2))
-        os.replace(tmp, path)
+        try:
+            tmp.write_text(json.dumps(cache, indent=2))
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)  # no-op after a successful replace
 
 
 def extract_python_imports(content: str) -> list[str]:
     """Top-level package names imported in a Python file (via ast, no false positives)."""
     names: set[str] = set()
-    try:
-        tree = ast.parse(content)
-    except SyntaxError:
+    tree = safe_parse(content)
+    if tree is None:
         return []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -429,8 +431,17 @@ def check_files_for_hallucinations(files: list[FileToScan]) -> list[Finding]:
                 if answer is not None:
                     exists, age_days = answer
                 elif entry:
-                    # Stale-if-error: an expired answer beats no answer during an outage.
+                    # Stale-if-error: an expired answer beats no answer during an outage. Its
+                    # age has grown since it was checked; without that, a package would be
+                    # reported as "recently published" forever during an outage.
                     exists, age_days = entry["exists"], entry["age_days"]
+                    checked_at = entry.get("checked_at")
+                    if age_days is not None:
+                        age_days = (
+                            None
+                            if checked_at is None
+                            else age_days + int((now - checked_at) // 86400)
+                        )
                 else:
                     # Fail open (don't flag what we couldn't check), but report it below so
                     # an outage never reads as a clean result.

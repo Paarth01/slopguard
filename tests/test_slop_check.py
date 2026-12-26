@@ -355,3 +355,96 @@ def test_expired_entry_is_used_when_the_registry_is_down(monkeypatch, tmp_path):
     _outage(monkeypatch, network=True)
     findings = _scan_one_import("fastjsonx")
     assert [f.rule_id for f in findings] == ["dependency-hallucination"]  # stale beats nothing
+
+
+def test_stale_answer_age_includes_time_since_it_was_checked(monkeypatch, tmp_path):
+    # 60 days old when checked 60 days ago -> 120 days old now: not "recently published".
+    import time
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    _write_cache(
+        tmp_path,
+        {"pypi:httpx": {"exists": True, "age_days": 60, "checked_at": time.time() - 60 * 86400}},
+    )
+    _outage(monkeypatch, network=True)
+    assert _scan_one_import("httpx") == []
+
+
+def test_successful_lookup_is_cached_with_a_timestamp(monkeypatch, tmp_path):
+    from slopguard.slop_check import _load_cache
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    calls = _outage(monkeypatch, network=True, ecosystems=())
+    _scan_one_import("requests")
+    _scan_one_import("requests")
+    assert calls == ["pypi:requests"]  # second scan served from cache
+    assert "checked_at" in _load_cache()["pypi:requests"]
+
+
+def test_cache_still_answers_after_an_ecosystem_is_marked_down(monkeypatch, tmp_path):
+    import time
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    _write_cache(
+        tmp_path,
+        {
+            "pypi:fresh_missing": {"exists": False, "age_days": None, "checked_at": time.time()},
+            "pypi:stale_missing": {"exists": False, "age_days": None, "checked_at": time.time() - 9 * 86400},
+        },
+    )
+    calls = _outage(monkeypatch, network=True)
+    files = [
+        FileToScan(path="a.py", content="import aaa_first\n", language="python"),
+        FileToScan(path="b.py", content="import fresh_missing\nimport stale_missing\n", language="python"),
+    ]
+    findings = check_files_for_hallucinations(files)
+    assert calls == ["pypi:aaa_first"]
+    assert sorted((f.file, f.rule_id) for f in findings) == [
+        ("a.py", "registry-unavailable"),
+        ("b.py", "dependency-hallucination"),
+        ("b.py", "dependency-hallucination"),
+    ]
+
+
+def test_network_down_state_is_not_carried_into_the_next_scan(monkeypatch, tmp_path):
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    calls = _outage(monkeypatch, network=True)
+    _scan_one_import("requests")
+    calls2 = _outage(monkeypatch, network=True, ecosystems=())  # registry is back
+    _scan_one_import("requests")
+    assert calls == ["pypi:requests"] and calls2 == ["pypi:requests"]
+
+
+def test_one_info_finding_per_ecosystem_and_stale_answers_on_non_network_errors(monkeypatch, tmp_path):
+    import time
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    _write_cache(
+        tmp_path,
+        {"npm:stale_js": {"exists": False, "age_days": None, "checked_at": time.time() - 9 * 86400}},
+    )
+    _outage(monkeypatch, network=False, ecosystems=("pypi", "npm"))
+    files = [
+        FileToScan(path="a.py", content="import p1\nimport p2\n", language="python"),
+        FileToScan(path="b.js", content="import a from 'j1';\nimport s from 'stale_js';\n", language="javascript"),
+    ]
+    findings = check_files_for_hallucinations(files)
+    info = sorted((f.file, f.title) for f in findings if f.rule_id == "registry-unavailable")
+    assert info == [
+        ("a.py", "Dependency check incomplete: pypi registry unavailable"),
+        ("b.js", "Dependency check incomplete: npm registry unavailable"),
+    ]
+    assert ("b.js", "dependency-hallucination") in [(f.file, f.rule_id) for f in findings]
+
+
+def test_cache_temp_file_is_removed_when_replace_fails(monkeypatch, tmp_path):
+    from slopguard.slop_check import _save_cache
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+
+    def locked(*_a, **_k):
+        raise PermissionError("cache file is open elsewhere")
+
+    monkeypatch.setattr("slopguard.slop_check.os.replace", locked)
+    _save_cache({"pypi:a": {"exists": True, "age_days": 1, "checked_at": 0}})
+    assert list(tmp_path.iterdir()) == []
