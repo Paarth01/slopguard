@@ -254,3 +254,26 @@ def test_registry_errors_raise_instead_of_claiming_the_package_exists(monkeypatc
     monkeypatch.setattr("slopguard.slop_check.requests.get", boom)
     with pytest.raises(RegistryUnavailable):
         check_pypi_package("anything")
+
+
+def test_failed_lookup_is_not_retried_within_the_same_scan(monkeypatch, tmp_path):
+    # During an outage, 5 files importing the same package must cost one timeout, not five.
+    from slopguard.slop_check import RegistryUnavailable
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    calls = []
+
+    def down(name):
+        calls.append(name)
+        raise RegistryUnavailable("pypi unreachable")
+
+    monkeypatch.setattr("slopguard.slop_check.check_pypi_package", down)
+    files = [
+        FileToScan(path=f"m{i}.py", content="import requests\n", language="python")
+        for i in range(5)
+    ]
+    assert check_files_for_hallucinations(files) == []
+    assert calls == ["requests"]
+
+    check_files_for_hallucinations(files[:1])  # a new scan asks the registry again
+    assert calls == ["requests", "requests"]

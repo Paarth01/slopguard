@@ -377,6 +377,10 @@ def check_files_for_hallucinations(files: list[FileToScan]) -> list[Finding]:
     now = datetime.now(timezone.utc).timestamp()
     findings: list[Finding] = []
     local_names = _local_module_names(files)
+    # Lookups that failed during this scan. Remembered only for this scan (not persisted), so
+    # an outage costs one timeout per package instead of one per importing file, and the
+    # next scan asks the registry again.
+    unavailable: set[str] = set()
 
     for file in files:
         if file.language == "python":
@@ -398,13 +402,16 @@ def check_files_for_hallucinations(files: list[FileToScan]) -> list[Finding]:
             # Entries without checked_at (older cache format) count as expired.
             if entry and now - entry.get("checked_at", 0) < _CACHE_TTL_SECONDS:
                 exists, age_days = entry["exists"], entry["age_days"]
+            elif cache_key in unavailable:
+                exists, age_days = True, None  # already failed this scan; fail open again
             else:
                 check = check_pypi_package if ecosystem == "pypi" else check_npm_package
                 try:
                     exists, age_days = check(lookup_name)
                 except RegistryUnavailable:
-                    # Fail open (don't flag a package we couldn't check), but don't cache the
+                    # Fail open (don't flag a package we couldn't check), but don't persist the
                     # non-answer: the next scan should ask the registry again.
+                    unavailable.add(cache_key)
                     exists, age_days = True, None
                 else:
                     cache[cache_key] = {"exists": exists, "age_days": age_days, "checked_at": now}
