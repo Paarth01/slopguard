@@ -448,3 +448,12 @@ def test_cache_temp_file_is_removed_when_replace_fails(monkeypatch, tmp_path):
     monkeypatch.setattr("slopguard.slop_check.os.replace", locked)
     _save_cache({"pypi:a": {"exists": True, "age_days": 1, "checked_at": 0}})
     assert list(tmp_path.iterdir()) == []
+
+
+def test_legacy_entry_without_timestamp_is_reported_as_unchecked_during_outage(monkeypatch, tmp_path):
+    # Old cache formats have no checked_at (and old versions cached registry failures as
+    # "exists"), so during an outage they must not quietly count as checked.
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path))
+    _write_cache(tmp_path, {"pypi:httpx": {"exists": True, "age_days": None}})
+    _outage(monkeypatch, network=True)
+    assert [f.rule_id for f in _scan_one_import("httpx")] == ["registry-unavailable"]

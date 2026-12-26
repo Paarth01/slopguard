@@ -33,7 +33,7 @@ SlopGuard runs three independent checks in one pass and merges their results int
 - **CI gating:** `--fail-on high` exits non-zero so a pipeline can block a merge.
 - **Hardened public API:** zip-bomb and zip-slip limits on uploads (size, member count, duplicate names, `..`/absolute paths). The GitHub fetch is SSRF-safe: a strict URL allowlist, a hard-coded `codeload` host, no redirects and a streamed size cap.
 - **Low-noise PR comments:** the Action updates its existing comment (found by an HTML marker) instead of posting a new one on every push.
-- **Tested and linted:** 192 tests (187 unit + 5 integration against real registries), with ruff and black in CI and a workflow that runs SlopGuard on its own PRs.
+- **Tested and linted:** 207 tests (202 unit + 5 integration against real registries), with ruff and black in CI and a workflow that runs SlopGuard on its own PRs.
 
 ## Tech stack
 
@@ -141,7 +141,7 @@ The interactive API docs are at [`/docs`](https://slopguard-nhri.onrender.com/do
 ## Testing
 
 ```bash
-pytest -m "not integration"   # 187 tests, no network
+pytest -m "not integration"   # 202 tests, no network
 pytest -m integration          # 5 tests against real PyPI / npm / GitHub
 ```
 
@@ -175,7 +175,7 @@ slopguard/
 │                       # report, scanner, github_fetch, cli, api
 ├── action/             # entrypoint.sh, post_comment.py (PR comment upsert)
 ├── templates/          # Jinja2 HTML report
-├── tests/              # 192 tests + fixtures for every rule
+├── tests/              # 207 tests + fixtures for every rule
 ├── action.yml          # Action metadata (reuses the root Dockerfile)
 ├── Dockerfile          # one image for both the API and the Action
 └── render.yaml         # Render deploy blueprint

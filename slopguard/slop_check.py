@@ -430,18 +430,15 @@ def check_files_for_hallucinations(files: list[FileToScan]) -> list[Finding]:
                         }
                 if answer is not None:
                     exists, age_days = answer
-                elif entry:
+                elif entry and entry.get("checked_at") is not None:
                     # Stale-if-error: an expired answer beats no answer during an outage. Its
                     # age has grown since it was checked; without that, a package would be
-                    # reported as "recently published" forever during an outage.
+                    # reported as "recently published" forever during an outage. Entries
+                    # without checked_at predate this format (and older versions cached
+                    # registry failures as "exists"), so they are reported as unchecked.
                     exists, age_days = entry["exists"], entry["age_days"]
-                    checked_at = entry.get("checked_at")
                     if age_days is not None:
-                        age_days = (
-                            None
-                            if checked_at is None
-                            else age_days + int((now - checked_at) // 86400)
-                        )
+                        age_days += int((now - entry["checked_at"]) // 86400)
                 else:
                     # Fail open (don't flag what we couldn't check), but report it below so
                     # an outage never reads as a clean result.
