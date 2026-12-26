@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import ast
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from slopguard.code_context import extract_snippet
@@ -51,8 +51,9 @@ def _scan_python(file: FileToScan) -> list[Finding]:
     findings: list[Finding] = []
     try:
         tree = ast.parse(file.content, filename=file.path)
-    except SyntaxError:
-        # Can't parse -- skip AST rules for this file rather than crash the scan.
+    except (SyntaxError, ValueError, RecursionError):
+        # Can't parse (bad syntax, null bytes, or nesting deeper than the parser allows) --
+        # skip AST rules for this file rather than crash the whole scan.
         return findings
 
     pickle_calls = _pickle_loader_calls(tree)
@@ -118,8 +119,9 @@ def _scan_python(file: FileToScan) -> list[Finding]:
                         line=node.lineno,
                         title="Unpickling untrusted data",
                         explanation=(
-                            f"{func_name}() unpickles data, which can execute arbitrary code "
-                            "if the data being deserialized isn't fully trusted."
+                            "This call unpickles data (directly, or by passing a pickle loader "
+                            "such as pickle.loads), which can execute arbitrary code if the data "
+                            "isn't fully trusted."
                         ),
                         confidence=0.6,
                         rule_id="pickle-loads",
@@ -340,153 +342,289 @@ def _attribute_chain(node: ast.expr) -> str:
     return ""
 
 
-_PICKLE_MODULES = frozenset({"pickle", "cPickle", "_pickle"})
+# Modules whose load/loads deserialize pickles (and can run arbitrary code). joblib only
+# exposes `load`.
+_PICKLE_LOADERS_BY_MODULE: dict[str, frozenset[str]] = {
+    **{
+        m: frozenset({"load", "loads"})
+        for m in ("pickle", "cPickle", "_pickle", "pickle5", "dill", "cloudpickle")
+    },
+    "joblib": frozenset({"load"}),
+}
 _PICKLE_LOADERS = frozenset({"load", "loads"})
+# A value of unknown origin with one of these names is treated as the pickle module.
+_PICKLE_MODULE_NAMES = frozenset({"pickle", "cPickle", "_pickle"})
+_MAX_ALIAS_DEPTH = 10
 
 
 @dataclass
 class _Binding:
     line: int
-    kind: str  # "module" (import), "loader" (from pickle import load[s]), "expr", "other"
-    module: str = ""  # kind == "module": full name of the imported module
-    value: ast.expr | None = None  # kind == "expr": right-hand side of `name = <value>`
+    kind: str  # "module" | "loader" | "expr" | "other"
+    module: str = ""  # kind == "module": full imported module name
+    value: ast.expr | None = None  # kind == "expr": the bound expression
+    scope: _Scope | None = None  # kind == "expr": scope the expression is evaluated in
 
 
 @dataclass
 class _Scope:
     parent: _Scope | None
     is_class: bool
-    bindings: dict[str, list[_Binding]]
+    bindings: dict[str, list[_Binding]] = field(default_factory=dict)
+    globals: set[str] = field(default_factory=set)
+    nonlocals: set[str] = field(default_factory=set)
 
-
-_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+    def module(self) -> _Scope:
+        scope = self
+        while scope.parent is not None:
+            scope = scope.parent
+        return scope
 
 
 def _bind(scope: _Scope, name: str, binding: _Binding) -> None:
-    scope.bindings.setdefault(name, []).append(binding)
+    target = scope
+    if name in scope.globals:
+        target = scope.module()
+    elif name in scope.nonlocals:
+        target = scope.parent or scope
+        while target.is_class and target.parent is not None:
+            target = target.parent
+    target.bindings.setdefault(name, []).append(binding)
 
 
-def _collect(node: ast.AST, scope: _Scope, calls: list[tuple[ast.Call, _Scope]]) -> None:
-    """Record every name binding per scope, and every call with the scope it appears in."""
-    for child in ast.iter_child_nodes(node):
-        _visit(child, scope, calls)
+def _bind_targets(scope: _Scope, target: ast.expr, value: ast.expr | None, line: int) -> None:
+    """Bind assignment targets, pairing `a, b = x, y` element-wise when possible."""
+    if isinstance(target, ast.Name):
+        if value is None:
+            _bind(scope, target.id, _Binding(line, "other"))
+        else:
+            _bind(scope, target.id, _Binding(line, "expr", value=value, scope=scope))
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        paired = (
+            isinstance(value, (ast.Tuple, ast.List))
+            and len(value.elts) == len(target.elts)
+            and not any(isinstance(e, ast.Starred) for e in target.elts)
+        )
+        for i, elt in enumerate(target.elts):
+            _bind_targets(scope, elt, value.elts[i] if paired else None, line)
+    elif isinstance(target, ast.Starred):
+        _bind_targets(scope, target.value, None, line)
 
 
-def _visit(node: ast.AST, scope: _Scope, calls: list[tuple[ast.Call, _Scope]]) -> None:
-    if isinstance(node, _SCOPE_NODES):
-        if not isinstance(node, ast.Lambda):
-            _bind(scope, node.name, _Binding(node.lineno, "other"))
-        inner = _Scope(scope, isinstance(node, ast.ClassDef), {})
-        if not isinstance(node, ast.ClassDef):
+def _collect(tree: ast.Module) -> list[tuple[ast.Call, _Scope]]:
+    """
+    Record every name binding per scope and every call with the scope it appears in.
+    Iterative (explicit stack), so deeply nested but valid code cannot hit the recursion
+    limit. Children are pushed in reverse so statements are processed in source order.
+    """
+    calls: list[tuple[ast.Call, _Scope]] = []
+    module = _Scope(None, False)
+    stack: list[tuple[ast.AST, _Scope]] = [(tree, module)]
+
+    def push(nodes: list, scope: _Scope) -> None:
+        stack.extend((n, scope) for n in reversed([n for n in nodes if n is not None]))
+
+    while stack:
+        node, scope = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            inner = _Scope(scope, False)
             a = node.args
-            for arg in [*a.posonlyargs, *a.args, a.vararg, *a.kwonlyargs, a.kwarg]:
+            positional = [*a.posonlyargs, *a.args]
+            defaults = [None] * (len(positional) - len(a.defaults)) + list(a.defaults)
+            # Parameters: a default is evaluated in the enclosing scope, so `loads=loads`
+            # binds the parameter to whatever `loads` means outside the function.
+            pairs = [
+                *zip(positional, defaults, strict=True),
+                *zip(a.kwonlyargs, a.kw_defaults, strict=True),
+            ]
+            for arg, default in pairs:
+                kind = "other" if default is None else "expr"
+                _bind(inner, arg.arg, _Binding(node.lineno, kind, value=default, scope=scope))
+            for arg in (a.vararg, a.kwarg):
                 if arg is not None:
                     _bind(inner, arg.arg, _Binding(node.lineno, "other"))
-        _collect(node, inner, calls)
-        return
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            top = alias.name.split(".")[0]
-            local, module = (alias.asname, alias.name) if alias.asname else (top, top)
-            _bind(scope, local, _Binding(node.lineno, "module", module))
-    elif isinstance(node, ast.ImportFrom):
-        # Relative imports (`from .pickle import loads`) are package-local, never stdlib.
-        module = node.module if node.level == 0 else None
-        for alias in node.names:
-            if alias.name == "*":
-                continue
-            kind = (
-                "loader" if module in _PICKLE_MODULES and alias.name in _PICKLE_LOADERS else "other"
-            )
-            _bind(scope, alias.asname or alias.name, _Binding(node.lineno, kind))
-    elif (
-        isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name)
-    ):
-        # `unpickle = pickle.loads` / `pk = pickle`: resolved later, in this scope. Visit the
-        # right-hand side itself (it may be a call), but not the target, which is bound here.
-        _bind(scope, node.targets[0].id, _Binding(node.lineno, "expr", value=node.value))
-        _visit(node.value, scope, calls)
-        return
-    elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-        _bind(scope, node.id, _Binding(node.lineno, "other"))  # for/with/walrus/tuple targets
-    elif isinstance(node, ast.ExceptHandler) and node.name:
-        _bind(scope, node.name, _Binding(node.lineno, "other"))
-    elif isinstance(node, ast.Call):
-        calls.append((node, scope))
-    _collect(node, scope, calls)
+            body = node.body if isinstance(node.body, list) else [node.body]
+            push(body, inner)
+            outer = [*a.defaults, *a.kw_defaults]
+            if not isinstance(node, ast.Lambda):
+                _bind(scope, node.name, _Binding(node.lineno, "other"))
+                outer = [*node.decorator_list, *outer]
+            push(outer, scope)
+            continue
+        if isinstance(node, ast.ClassDef):
+            _bind(scope, node.name, _Binding(node.lineno, "other"))
+            push(node.body, _Scope(scope, True))
+            push([*node.decorator_list, *node.bases, *node.keywords], scope)
+            continue
+        if isinstance(node, ast.Global):
+            scope.globals.update(node.names)
+        elif isinstance(node, ast.Nonlocal):
+            scope.nonlocals.update(node.names)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                local, module_name = (alias.asname, alias.name) if alias.asname else (top, top)
+                _bind(scope, local, _Binding(node.lineno, "module", module_name))
+        elif isinstance(node, ast.ImportFrom):
+            # Relative imports (`from .pickle import loads`) are package-local, never stdlib.
+            source = node.module if node.level == 0 else None
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                loaders = _PICKLE_LOADERS_BY_MODULE.get(source or "", frozenset())
+                kind = "loader" if alias.name in loaders else "other"
+                _bind(scope, alias.asname or alias.name, _Binding(node.lineno, kind))
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:  # `a = b = pickle.loads` binds both
+                _bind_targets(scope, target, node.value, node.lineno)
+            push([node.value], scope)
+            continue
+        elif (isinstance(node, ast.AnnAssign) and node.value is not None) or isinstance(
+            node, ast.NamedExpr
+        ):
+            # `loads: Callable = pickle.loads` and `(pk := pickle)` alias like plain `=`.
+            _bind_targets(scope, node.target, node.value, node.lineno)
+            push([node.value], scope)
+            continue
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            _bind(scope, node.id, _Binding(node.lineno, "other"))  # for/with/del targets
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            _bind(scope, node.name, _Binding(node.lineno, "other"))
+        elif isinstance(node, ast.Call):
+            calls.append((node, scope))
+        push(list(ast.iter_child_nodes(node)), scope)
+    return calls
 
 
-def _lookup(scope: _Scope, name: str, line: int) -> tuple[_Binding, _Scope] | None:
+def _candidates(scope: _Scope, name: str, line: int) -> list[_Binding] | None:
     """
-    Resolve `name` as Python would at `line`: the call's own scope first (the binding in
-    effect at that line), then enclosing function scopes and the module (their last binding,
-    since enclosing code has normally finished running by the time an inner function is
-    called). Class bodies are not visible from functions nested in them.
+    Every binding of `name` that may be in effect at `line` (may-alias, as a security rule
+    needs: if/else and try/except imports are alternatives, not a sequence). In the call's
+    own scope that is every binding at or before the line (or all of them if none precede
+    it); in an enclosing function or the module it is every binding, because enclosing code
+    has normally run by the time an inner function is called. Class bodies are not visible
+    from functions nested in them. None means the name is unbound.
     """
     current: _Scope | None = scope
-    own_scope = True
+    own = True
     while current is not None:
-        if current.is_class and not own_scope:
+        if current.is_class and not own:
             current = current.parent
             continue
         bindings = current.bindings.get(name)
         if bindings:
-            if own_scope:
-                before = [b for b in bindings if b.line <= line]
-                return (before[-1] if before else bindings[0]), current
-            return bindings[-1], current
+            if own:
+                return [b for b in bindings if b.line <= line] or bindings
+            return bindings
         current = current.parent
-        own_scope = False
+        own = False
     return None
 
 
-def _refers_to_pickle_module(expr: ast.expr, scope: _Scope, line: int, depth: int = 0) -> bool:
-    if not isinstance(expr, ast.Name) or depth > 10:
+def _is_import_of_pickle(call: ast.Call) -> bool:
+    """`importlib.import_module("pickle")` or `__import__("pickle")`."""
+    name = _call_name(call)
+    if name not in ("importlib.import_module", "import_module", "__import__"):
         return False
-    found = _lookup(scope, expr.id, line)
-    if found is None:
-        return expr.id in _PICKLE_MODULES  # unimported snippet: `pickle.loads(...)`
-    binding, where = found
-    if binding.kind == "module":
-        return binding.module in _PICKLE_MODULES
-    if binding.kind == "expr" and binding.value is not None:
-        return _refers_to_pickle_module(binding.value, where, binding.line, depth + 1)
-    # Bound to something we can't follow (a parameter, a loop variable, ...). For a security
-    # rule, keep flagging a value literally named after the pickle module.
-    return expr.id in _PICKLE_MODULES
+    arg = call.args[0] if call.args else None
+    return isinstance(arg, ast.Constant) and arg.value in _PICKLE_LOADERS_BY_MODULE
+
+
+def _pickle_module_of(
+    expr: ast.expr, scope: _Scope, line: int, depth: int = 0
+) -> tuple[bool, str | None]:
+    """
+    Whether `expr` may be a pickle-compatible module. Returns (definitely_or_maybe, module):
+    module is the resolved module name when known (to pick its loader names), else None.
+    A name that resolves only to things we can't follow (a parameter, a call result, None)
+    is treated as pickle when it is literally named after the pickle module.
+    """
+    if depth > _MAX_ALIAS_DEPTH:
+        return False, None
+    if isinstance(expr, ast.IfExp):
+        return _first_pickle_module([expr.body, expr.orelse], scope, line, depth)
+    if isinstance(expr, ast.BoolOp):
+        return _first_pickle_module(expr.values, scope, line, depth)
+    if isinstance(expr, ast.Call) and _is_import_of_pickle(expr):
+        arg = expr.args[0]
+        return True, arg.value if isinstance(arg, ast.Constant) else None
+    if not isinstance(expr, ast.Name):
+        return False, None
+    candidates = _candidates(scope, expr.id, line)
+    literal = expr.id in _PICKLE_MODULE_NAMES
+    if candidates is None:
+        return literal, expr.id if literal else None
+    unknown = False
+    for b in candidates:
+        if b.kind == "module":
+            top = b.module.split(".")[0]
+            if top in _PICKLE_LOADERS_BY_MODULE:
+                return True, top
+        elif b.kind == "expr" and b.value is not None and b.scope is not None:
+            hit, module = _pickle_module_of(b.value, b.scope, b.line, depth + 1)
+            if hit:
+                return True, module
+            if not isinstance(b.value, (ast.Name, ast.IfExp, ast.BoolOp)):
+                unknown = True  # a call result, attribute chain, None...: can't follow it
+        elif b.kind == "other":
+            unknown = True
+    if unknown and literal:
+        return True, expr.id
+    return False, None
+
+
+def _first_pickle_module(
+    exprs: list[ast.expr], scope: _Scope, line: int, depth: int
+) -> tuple[bool, str | None]:
+    for e in exprs:
+        hit, module = _pickle_module_of(e, scope, line, depth + 1)
+        if hit:
+            return True, module
+    return False, None
 
 
 def _is_pickle_loader(expr: ast.expr, scope: _Scope, line: int, depth: int = 0) -> bool:
-    if depth > 10:
+    if depth > _MAX_ALIAS_DEPTH:
         return False
     if isinstance(expr, ast.Attribute):
-        return expr.attr in _PICKLE_LOADERS and _refers_to_pickle_module(
-            expr.value, scope, line, depth + 1
-        )
-    if isinstance(expr, ast.Name):
-        found = _lookup(scope, expr.id, line)
-        if found is None:
+        if expr.attr not in _PICKLE_LOADERS:
             return False
-        binding, where = found
-        if binding.kind == "loader":
-            return True
-        if binding.kind == "expr" and binding.value is not None:
-            return _is_pickle_loader(binding.value, where, binding.line, depth + 1)
+        hit, module = _pickle_module_of(expr.value, scope, line, depth + 1)
+        return hit and expr.attr in _PICKLE_LOADERS_BY_MODULE.get(module or "pickle", frozenset())
+    if isinstance(expr, (ast.IfExp, ast.BoolOp)):
+        parts = [expr.body, expr.orelse] if isinstance(expr, ast.IfExp) else expr.values
+        return any(_is_pickle_loader(p, scope, line, depth + 1) for p in parts)
+    if isinstance(expr, ast.Name):
+        for b in _candidates(scope, expr.id, line) or []:
+            if b.kind == "loader":
+                return True
+            if (
+                b.kind == "expr"
+                and b.value is not None
+                and b.scope is not None
+                and _is_pickle_loader(b.value, b.scope, b.line, depth + 1)
+            ):
+                return True
     return False
 
 
 def _pickle_loader_calls(tree: ast.Module) -> set[int]:
     """
-    ids of the Call nodes that unpickle: `pickle.load[s](...)`, through `import pickle as pk`,
-    `from pickle import loads [as x]`, or an alias such as `unpickle = pickle.loads`. Names are
-    resolved per scope, so `from json import loads` in one function is not confused with
-    `from pickle import loads` in another, and relative imports are never treated as stdlib.
+    ids of Call nodes that unpickle: calling a pickle loader (`pickle.loads(...)`, via
+    `import pickle as pk`, `from pickle import loads`, an alias, or a pickle-compatible
+    module such as dill), or passing one as an argument (`map(pickle.loads, rows)`,
+    `df.apply(pickle.loads)`). Names are resolved per scope, so `from json import loads` in
+    one function is not confused with `from pickle import loads` in another.
     """
-    calls: list[tuple[ast.Call, _Scope]] = []
-    _collect(tree, _Scope(None, False, {}), calls)
-    return {id(call) for call, scope in calls if _is_pickle_loader(call.func, scope, call.lineno)}
+    found: set[int] = set()
+    for call, scope in _collect(tree):
+        line = call.lineno
+        arguments = [*call.args, *(k.value for k in call.keywords)]
+        if _is_pickle_loader(call.func, scope, line) or any(
+            _is_pickle_loader(a, scope, line) for a in arguments
+        ):
+            found.add(id(call))
+    return found
 
 
 def _is_execute_call(node: ast.Call) -> bool:

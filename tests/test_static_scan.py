@@ -171,10 +171,10 @@ def _pickle_lines(code):
             [5],
             id="nested-function-sees-enclosing-import",
         ),
-        pytest.param(
+        pytest.param(  # may-alias by design: a security rule prefers this false positive
             "from pickle import loads\nloads(a)\nfrom json import loads\nloads(b)\n",
-            [2],
-            id="module-level-rebinding",
+            [2, 4],
+            id="module-level-rebinding-is-conservative",
         ),
         pytest.param(
             "import pickle\nunpickle = pickle.loads\nobj = unpickle(d)\n", [3], id="alias-assignment"
@@ -196,3 +196,136 @@ def _pickle_lines(code):
 )
 def test_pickle_rule_resolves_names_by_scope(code, expected_lines):
     assert _pickle_lines(code) == expected_lines
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_lines"),
+    [
+        # pickle-compatible modules, including the `import X as pickle` idiom
+        pytest.param("import dill as pickle\nobj = pickle.loads(b)\n", [2], id="dill-as-pickle"),
+        pytest.param("import cloudpickle\nobj = cloudpickle.loads(b)\n", [2], id="cloudpickle"),
+        pytest.param("import joblib\nm = joblib.load(p)\n", [2], id="joblib-load"),
+        pytest.param("import joblib\njoblib.dump(m, p)\n", [], id="joblib-dump-is-safe"),
+        # alternatives are may-alias: any branch that imports pickle counts
+        pytest.param(
+            "import os\nif os.environ.get('S') == 'pickle':\n    import pickle as ser\nelse:\n"
+            "    import json as ser\n\ndef load(b):\n    return ser.loads(b)\n",
+            [8],
+            id="if-else-module-alias",
+        ),
+        pytest.param(
+            "def load(d, fmt):\n    if fmt == 'pickle':\n        from pickle import loads\n"
+            "    else:\n        from json import loads\n    return loads(d)\n",
+            [6],
+            id="if-else-from-import",
+        ),
+        pytest.param(
+            "try:\n    from _pickle import loads\nexcept ImportError:\n"
+            "    from pickle import _loads as loads\nobj = loads(b)\n",
+            [5],
+            id="try-except-fallback",
+        ),
+        # dynamic imports and unfollowable values named pickle
+        pytest.param(
+            "import importlib\npickle = importlib.import_module('pickle')\nobj = pickle.loads(b)\n",
+            [3],
+            id="importlib",
+        ),
+        pytest.param("pk = __import__('pickle')\nobj = pk.loads(b)\n", [2], id="dunder-import"),
+        pytest.param(
+            "def load(b):\n    try:\n        import pickle\n    except ImportError:\n"
+            "        pickle = None\n    return pickle.loads(b)\n",
+            [6],
+            id="none-fallback",
+        ),
+        pytest.param(
+            "from . import pickle\nobj = pickle.loads(b)\n", [2], id="relative-compat-shim-named-pickle"
+        ),
+        # global / nonlocal
+        pytest.param(
+            "_pk = None\n\ndef _init():\n    global _pk\n    import pickle as _pk\n\n"
+            "def load(b):\n    return _pk.loads(b)\n",
+            [8],
+            id="global-lazy-import",
+        ),
+        # parameters with pickle defaults (evaluated in the enclosing scope)
+        pytest.param(
+            "from pickle import loads\n\ndef f(b, loads=loads):\n    return loads(b)\n",
+            [4],
+            id="default-arg-local-binding",
+        ),
+        pytest.param(
+            "import pickle\n\ndef f(b, _loads=pickle.loads):\n    return _loads(b)\n",
+            [4],
+            id="default-arg-attribute",
+        ),
+        # alias forms
+        pytest.param(
+            "import pickle\nfrom typing import Callable\nloads: Callable = pickle.loads\nobj = loads(b)\n",
+            [4],
+            id="annotated-alias",
+        ),
+        pytest.param(
+            "import pickle, json\nl, d = pickle.loads, json.dumps\nobj = l(b)\ns = d(o)\n",
+            [3],
+            id="tuple-alias",
+        ),
+        pytest.param("import pickle\na = b = pickle.loads\nobj = b(x)\n", [3], id="chained-alias"),
+        pytest.param(
+            "import pickle, json\nser = pickle if binary else json\nobj = ser.loads(b)\n",
+            [3],
+            id="conditional-alias",
+        ),
+        # loaders passed as values
+        pytest.param("import pickle\nrows = list(map(pickle.loads, blobs))\n", [2], id="map"),
+        pytest.param("import pickle\ndf['o'] = df['b'].apply(pickle.loads)\n", [2], id="apply"),
+        pytest.param(
+            "import functools, pickle\nload = functools.partial(pickle.loads, fix_imports=False)\n",
+            [2],
+            id="partial",
+        ),
+        pytest.param("import json\nrows = list(map(json.loads, blobs))\n", [], id="map-json"),
+        # scoping rules the review found untested
+        pytest.param(
+            "async def a(d):\n    from pickle import loads\n    return loads(d)\n\n"
+            "async def b(d):\n    from json import loads\n    return loads(d)\n",
+            [3],
+            id="async-def-is-a-scope",
+        ),
+        pytest.param(
+            "from json import loads\n\nclass C:\n    from pickle import loads\n\n"
+            "    def m(self, d):\n        return loads(d)\n",
+            [],
+            id="class-body-invisible-to-methods",
+        ),
+        pytest.param(
+            "from pickle import loads\nf = lambda loads: loads(b)\n", [], id="lambda-param-shadows"
+        ),
+        pytest.param(
+            "from json import loads\n\ndef decode(d):\n    return loads(d)\n\nfrom pickle import loads\n",
+            [4],
+            id="enclosing-scope-considers-every-binding",
+        ),
+        pytest.param("x = y\ny = x\nx.loads(d)\n", [], id="cyclic-alias-terminates"),
+    ],
+)
+def test_pickle_rule_review_cases(code, expected_lines):
+    assert _pickle_lines(code) == expected_lines
+
+
+def test_deeply_nested_code_does_not_crash_the_scan():
+    # Generated code can nest hundreds of levels deep; one such file must not abort the scan
+    # or hide findings in other files.
+    from slopguard.static_scan import scan_files
+
+    deep_concat = "x = " + " + ".join(["a"] * 600) + "\n"
+    deep_elif = "if a == 0:\n    pass\n" + "".join(f"elif a == {i}:\n    pass\n" for i in range(1, 600))
+    files = [
+        FileToScan(path="concat.py", content=deep_concat, language="python"),
+        FileToScan(path="elif.py", content=deep_elif, language="python"),
+        FileToScan(path="app.py", content="import pickle\nobj = pickle.loads(b)\n", language="python"),
+    ]
+    findings = scan_files(files)
+    assert [(f.file, f.rule_id) for f in findings if f.rule_id == "pickle-loads"] == [
+        ("app.py", "pickle-loads")
+    ]
