@@ -55,7 +55,7 @@ def _scan_python(file: FileToScan) -> list[Finding]:
         # Can't parse -- skip AST rules for this file rather than crash the scan.
         return findings
 
-    pickle_loaders = _pickle_loader_names(tree)
+    pickle_calls = _pickle_loader_calls(tree)
 
     for node in ast.walk(tree):
         # Rule: hardcoded-secret
@@ -108,7 +108,7 @@ def _scan_python(file: FileToScan) -> list[Finding]:
                         rule_id="eval-on-input",
                     )
                 )
-            elif func_name in pickle_loaders:
+            elif id(node) in pickle_calls:
                 findings.append(
                     Finding(
                         id=f"static-{file.path}-{node.lineno}-pickle",
@@ -344,24 +344,149 @@ _PICKLE_MODULES = frozenset({"pickle", "cPickle", "_pickle"})
 _PICKLE_LOADERS = frozenset({"load", "loads"})
 
 
-def _pickle_loader_names(tree: ast.AST) -> set[str]:
+@dataclass
+class _Binding:
+    line: int
+    kind: str  # "module" (import), "loader" (from pickle import load[s]), "expr", "other"
+    module: str = ""  # kind == "module": full name of the imported module
+    value: ast.expr | None = None  # kind == "expr": right-hand side of `name = <value>`
+
+
+@dataclass
+class _Scope:
+    parent: _Scope | None
+    is_class: bool
+    bindings: dict[str, list[_Binding]]
+
+
+_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+def _bind(scope: _Scope, name: str, binding: _Binding) -> None:
+    scope.bindings.setdefault(name, []).append(binding)
+
+
+def _collect(node: ast.AST, scope: _Scope, calls: list[tuple[ast.Call, _Scope]]) -> None:
+    """Record every name binding per scope, and every call with the scope it appears in."""
+    for child in ast.iter_child_nodes(node):
+        _visit(child, scope, calls)
+
+
+def _visit(node: ast.AST, scope: _Scope, calls: list[tuple[ast.Call, _Scope]]) -> None:
+    if isinstance(node, _SCOPE_NODES):
+        if not isinstance(node, ast.Lambda):
+            _bind(scope, node.name, _Binding(node.lineno, "other"))
+        inner = _Scope(scope, isinstance(node, ast.ClassDef), {})
+        if not isinstance(node, ast.ClassDef):
+            a = node.args
+            for arg in [*a.posonlyargs, *a.args, a.vararg, *a.kwonlyargs, a.kwarg]:
+                if arg is not None:
+                    _bind(inner, arg.arg, _Binding(node.lineno, "other"))
+        _collect(node, inner, calls)
+        return
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            top = alias.name.split(".")[0]
+            local, module = (alias.asname, alias.name) if alias.asname else (top, top)
+            _bind(scope, local, _Binding(node.lineno, "module", module))
+    elif isinstance(node, ast.ImportFrom):
+        # Relative imports (`from .pickle import loads`) are package-local, never stdlib.
+        module = node.module if node.level == 0 else None
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            kind = (
+                "loader" if module in _PICKLE_MODULES and alias.name in _PICKLE_LOADERS else "other"
+            )
+            _bind(scope, alias.asname or alias.name, _Binding(node.lineno, kind))
+    elif (
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    ):
+        # `unpickle = pickle.loads` / `pk = pickle`: resolved later, in this scope. Visit the
+        # right-hand side itself (it may be a call), but not the target, which is bound here.
+        _bind(scope, node.targets[0].id, _Binding(node.lineno, "expr", value=node.value))
+        _visit(node.value, scope, calls)
+        return
+    elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+        _bind(scope, node.id, _Binding(node.lineno, "other"))  # for/with/walrus/tuple targets
+    elif isinstance(node, ast.ExceptHandler) and node.name:
+        _bind(scope, node.name, _Binding(node.lineno, "other"))
+    elif isinstance(node, ast.Call):
+        calls.append((node, scope))
+    _collect(node, scope, calls)
+
+
+def _lookup(scope: _Scope, name: str, line: int) -> tuple[_Binding, _Scope] | None:
     """
-    Call names that unpickle in this file: `pickle.load`/`pickle.loads`, the same through
-    an alias (`import pickle as pk` -> `pk.loads`), and bare names brought in with
-    `from pickle import loads [as unpickle]`. Matching only the literal `pickle.loads`
-    missed all of these.
+    Resolve `name` as Python would at `line`: the call's own scope first (the binding in
+    effect at that line), then enclosing function scopes and the module (their last binding,
+    since enclosing code has normally finished running by the time an inner function is
+    called). Class bodies are not visible from functions nested in them.
     """
-    names = {f"{mod}.{fn}" for mod in _PICKLE_MODULES for fn in _PICKLE_LOADERS}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name in _PICKLE_MODULES and alias.asname:
-                    names |= {f"{alias.asname}.{fn}" for fn in _PICKLE_LOADERS}
-        elif isinstance(node, ast.ImportFrom) and node.module in _PICKLE_MODULES:
-            for alias in node.names:
-                if alias.name in _PICKLE_LOADERS:
-                    names.add(alias.asname or alias.name)
-    return names
+    current: _Scope | None = scope
+    own_scope = True
+    while current is not None:
+        if current.is_class and not own_scope:
+            current = current.parent
+            continue
+        bindings = current.bindings.get(name)
+        if bindings:
+            if own_scope:
+                before = [b for b in bindings if b.line <= line]
+                return (before[-1] if before else bindings[0]), current
+            return bindings[-1], current
+        current = current.parent
+        own_scope = False
+    return None
+
+
+def _refers_to_pickle_module(expr: ast.expr, scope: _Scope, line: int, depth: int = 0) -> bool:
+    if not isinstance(expr, ast.Name) or depth > 10:
+        return False
+    found = _lookup(scope, expr.id, line)
+    if found is None:
+        return expr.id in _PICKLE_MODULES  # unimported snippet: `pickle.loads(...)`
+    binding, where = found
+    if binding.kind == "module":
+        return binding.module in _PICKLE_MODULES
+    if binding.kind == "expr" and binding.value is not None:
+        return _refers_to_pickle_module(binding.value, where, binding.line, depth + 1)
+    # Bound to something we can't follow (a parameter, a loop variable, ...). For a security
+    # rule, keep flagging a value literally named after the pickle module.
+    return expr.id in _PICKLE_MODULES
+
+
+def _is_pickle_loader(expr: ast.expr, scope: _Scope, line: int, depth: int = 0) -> bool:
+    if depth > 10:
+        return False
+    if isinstance(expr, ast.Attribute):
+        return expr.attr in _PICKLE_LOADERS and _refers_to_pickle_module(
+            expr.value, scope, line, depth + 1
+        )
+    if isinstance(expr, ast.Name):
+        found = _lookup(scope, expr.id, line)
+        if found is None:
+            return False
+        binding, where = found
+        if binding.kind == "loader":
+            return True
+        if binding.kind == "expr" and binding.value is not None:
+            return _is_pickle_loader(binding.value, where, binding.line, depth + 1)
+    return False
+
+
+def _pickle_loader_calls(tree: ast.Module) -> set[int]:
+    """
+    ids of the Call nodes that unpickle: `pickle.load[s](...)`, through `import pickle as pk`,
+    `from pickle import loads [as x]`, or an alias such as `unpickle = pickle.loads`. Names are
+    resolved per scope, so `from json import loads` in one function is not confused with
+    `from pickle import loads` in another, and relative imports are never treated as stdlib.
+    """
+    calls: list[tuple[ast.Call, _Scope]] = []
+    _collect(tree, _Scope(None, False, {}), calls)
+    return {id(call) for call, scope in calls if _is_pickle_loader(call.func, scope, call.lineno)}
 
 
 def _is_execute_call(node: ast.Call) -> bool:

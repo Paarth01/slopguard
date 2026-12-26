@@ -140,3 +140,59 @@ def test_pickle_rule_catches_every_way_of_unpickling(code):
 def test_pickle_rule_ignores_non_pickle_loads(code):
     findings = scan_file(FileToScan(path="p.py", content=code, language="python"))
     assert not any(f.rule_id == "pickle-loads" for f in findings)
+
+
+def _pickle_lines(code):
+    findings = scan_file(FileToScan(path="p.py", content=code, language="python"))
+    return sorted(f.line for f in findings if f.rule_id == "pickle-loads")
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_lines"),
+    [
+        pytest.param(  # review case: an import in one function must not leak into another
+            "def decode_pickle(data):\n    from pickle import loads\n    return loads(data)\n\n"
+            "def decode_json(data):\n    from json import loads\n    return loads(data)\n",
+            [3],
+            id="function-local-imports",
+        ),
+        pytest.param(
+            "from .pickle import loads\nobj = loads(data)\n", [], id="relative-import-is-not-stdlib"
+        ),
+        pytest.param(
+            "def a(d):\n    import pickle as s\n    return s.loads(d)\n\n"
+            "def b(d):\n    import json as s\n    return s.loads(d)\n",
+            [3],
+            id="module-alias-per-function",
+        ),
+        pytest.param(
+            "def outer():\n    from pickle import loads\n\n"
+            "    def inner(d):\n        return loads(d)\n\n    return inner\n",
+            [5],
+            id="nested-function-sees-enclosing-import",
+        ),
+        pytest.param(
+            "from pickle import loads\nloads(a)\nfrom json import loads\nloads(b)\n",
+            [2],
+            id="module-level-rebinding",
+        ),
+        pytest.param(
+            "import pickle\nunpickle = pickle.loads\nobj = unpickle(d)\n", [3], id="alias-assignment"
+        ),
+        pytest.param(
+            "def f(d):\n    return loads(d)\n\nfrom pickle import loads\n",
+            [2],
+            id="function-uses-later-module-import",
+        ),
+        pytest.param(
+            "import json as pickle\nobj = pickle.loads(s)\n", [], id="pickle-name-bound-to-json"
+        ),
+        pytest.param(
+            "def f(pickle, d):\n    return pickle.loads(d)\n",
+            [2],
+            id="unknown-value-named-pickle-stays-flagged",
+        ),
+    ],
+)
+def test_pickle_rule_resolves_names_by_scope(code, expected_lines):
+    assert _pickle_lines(code) == expected_lines
