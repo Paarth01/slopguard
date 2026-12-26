@@ -55,6 +55,8 @@ def _scan_python(file: FileToScan) -> list[Finding]:
         # Can't parse -- skip AST rules for this file rather than crash the scan.
         return findings
 
+    pickle_loaders = _pickle_loader_names(tree)
+
     for node in ast.walk(tree):
         # Rule: hardcoded-secret
         if isinstance(node, ast.Assign):
@@ -106,7 +108,7 @@ def _scan_python(file: FileToScan) -> list[Finding]:
                         rule_id="eval-on-input",
                     )
                 )
-            elif func_name == "pickle.loads" or func_name == "loads" and _is_pickle_module(node):
+            elif func_name in pickle_loaders:
                 findings.append(
                     Finding(
                         id=f"static-{file.path}-{node.lineno}-pickle",
@@ -116,8 +118,8 @@ def _scan_python(file: FileToScan) -> list[Finding]:
                         line=node.lineno,
                         title="Unpickling untrusted data",
                         explanation=(
-                            "pickle.loads() can execute arbitrary code if the data being "
-                            "deserialized isn't fully trusted."
+                            f"{func_name}() unpickles data, which can execute arbitrary code "
+                            "if the data being deserialized isn't fully trusted."
                         ),
                         confidence=0.6,
                         rule_id="pickle-loads",
@@ -338,8 +340,28 @@ def _attribute_chain(node: ast.expr) -> str:
     return ""
 
 
-def _is_pickle_module(node: ast.Call) -> bool:
-    return _call_name(node) == "pickle.loads"
+_PICKLE_MODULES = frozenset({"pickle", "cPickle", "_pickle"})
+_PICKLE_LOADERS = frozenset({"load", "loads"})
+
+
+def _pickle_loader_names(tree: ast.AST) -> set[str]:
+    """
+    Call names that unpickle in this file: `pickle.load`/`pickle.loads`, the same through
+    an alias (`import pickle as pk` -> `pk.loads`), and bare names brought in with
+    `from pickle import loads [as unpickle]`. Matching only the literal `pickle.loads`
+    missed all of these.
+    """
+    names = {f"{mod}.{fn}" for mod in _PICKLE_MODULES for fn in _PICKLE_LOADERS}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _PICKLE_MODULES and alias.asname:
+                    names |= {f"{alias.asname}.{fn}" for fn in _PICKLE_LOADERS}
+        elif isinstance(node, ast.ImportFrom) and node.module in _PICKLE_MODULES:
+            for alias in node.names:
+                if alias.name in _PICKLE_LOADERS:
+                    names.add(alias.asname or alias.name)
+    return names
 
 
 def _is_execute_call(node: ast.Call) -> bool:

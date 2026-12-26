@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from slopguard.static_scan import FileToScan, scan_file
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -108,3 +110,33 @@ def test_js_weak_crypto_detected():
     )
     findings = scan_file(js)
     assert any(f.rule_id == "weak-crypto" for f in findings)
+
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import pickle\nobj = pickle.loads(data)\n",
+        "import pickle\nobj = pickle.load(fh)\n",
+        "from pickle import loads\nobj = loads(data)\n",
+        "from pickle import load as unpickle\nobj = unpickle(fh)\n",
+        "import pickle as pk\nobj = pk.loads(data)\n",
+        "import _pickle\nobj = _pickle.loads(data)\n",
+    ],
+)
+def test_pickle_rule_catches_every_way_of_unpickling(code):
+    findings = scan_file(FileToScan(path="p.py", content=code, language="python"))
+    assert [f.rule_id for f in findings] == ["pickle-loads"]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from json import loads\nobj = loads(data)\n",  # same name, different module
+        "import json\nobj = json.load(fh)\n",
+        "import pickle\nblob = pickle.dumps(obj)\n",  # serialising is not the risk
+    ],
+)
+def test_pickle_rule_ignores_non_pickle_loads(code):
+    findings = scan_file(FileToScan(path="p.py", content=code, language="python"))
+    assert not any(f.rule_id == "pickle-loads" for f in findings)
