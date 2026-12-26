@@ -329,3 +329,99 @@ def test_deeply_nested_code_does_not_crash_the_scan():
     assert [(f.file, f.rule_id) for f in findings if f.rule_id == "pickle-loads"] == [
         ("app.py", "pickle-loads")
     ]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_lines"),
+    [
+        pytest.param("import ray.cloudpickle as pickle\nobj = pickle.loads(b)\n", [2], id="dotted-cloudpickle"),
+        pytest.param("import six.moves.cPickle as pickle\nobj = pickle.loads(b)\n", [2], id="six-moves-cpickle"),
+        pytest.param("import ray.cloudpickle\nobj = ray.cloudpickle.loads(b)\n", [2], id="attribute-chain"),
+        pytest.param(
+            "from mypkg.compat import pickle_module\npickle = pickle_module\nobj = pickle.loads(b)\n",
+            [3],
+            id="unknown-alias-named-pickle",
+        ),
+        pytest.param(
+            "from .compat import cpickle_impl, json_impl\npickle, json = cpickle_impl, json_impl\n"
+            "obj = pickle.loads(b)\n",
+            [3],
+            id="unknown-tuple-alias-named-pickle",
+        ),
+        pytest.param(
+            "import pickle\nclass Codec:\n    pickle = pickle\n    DEFAULT = pickle.loads(BLOB)\n",
+            [4],
+            id="class-body-self-alias",
+        ),
+        # calls inside assignment targets and annotations are evaluated, so they count
+        pytest.param("import pickle\nindex[pickle.loads(k)] = v\n", [2], id="subscript-target"),
+        pytest.param("import pickle\npickle.loads(b).cached = True\n", [2], id="attribute-target"),
+        pytest.param("import pickle\na, d[pickle.loads(k)] = 1, 2\n", [2], id="tuple-target"),
+        pytest.param("import pickle\nd[pickle.loads(k)]: int = 3\n", [2], id="annotated-target"),
+        pytest.param("import pickle\ndef f(x: T[pickle.loads(b)]): ...\n", [2], id="param-annotation"),
+        pytest.param("import pickle\ndef f() -> pickle.loads(b): ...\n", [2], id="return-annotation"),
+    ],
+)
+def test_pickle_rule_round_two_review_cases(code, expected_lines):
+    assert _pickle_lines(code) == expected_lines
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # self-referential rebinding used to make resolution exponential
+        pytest.param(
+            "import pickle\ndef f(text, strip):\n"
+            + "".join(f"    text = text.replace('a{i}', 'b') if strip else text\n" for i in range(30))
+            + "    pickle.loads(text)\n",
+            id="ifexp-self-rebind",
+        ),
+        pytest.param(
+            "import pickle\ndef f(a, b):\n"
+            + "".join("    a, b = b, a\n    step(a, b)\n" for _ in range(30))
+            + "    pickle.loads(a)\n",
+            id="swap-rebind",
+        ),
+        # heavy rebinding with many uses used to be quadratic
+        pytest.param(
+            "import pickle\n" + "".join(f"v = {i}.5\nrow = f(v)\n" for i in range(8000)),
+            id="generated-module",
+        ),
+    ],
+)
+def test_pickle_resolution_stays_fast(code):
+    import time
+
+    start = time.perf_counter()
+    scan_file(FileToScan(path="gen.py", content=code, language="python"))
+    assert time.perf_counter() - start < 3.0
+
+
+def test_files_with_a_utf8_bom_are_scanned(tmp_path):
+    from slopguard.input_parser import collect_files
+    from slopguard.static_scan import scan_files
+
+    (tmp_path / "bom.py").write_bytes(b"\xef\xbb\xbfimport pickle\nobj = pickle.loads(b)\n")
+    findings = scan_files(collect_files(str(tmp_path)))
+    assert [(f.rule_id, f.line) for f in findings] == [("pickle-loads", 2)]
+    # content handed in directly (not via collect_files) is handled too
+    direct = FileToScan(path="d.py", content="\ufeffimport pickle\npickle.loads(b)\n", language="python")
+    assert [f.rule_id for f in scan_file(direct)] == ["pickle-loads"]
+
+
+def test_unparseable_deep_files_do_not_crash_the_full_scan(tmp_path, monkeypatch):
+    # The parser raises RecursionError or MemoryError ("Parser stack overflowed") on very
+    # deep code; both the static scan and the dependency check must skip such files.
+    from slopguard.scanner import run_scan
+
+    monkeypatch.setenv("SLOPGUARD_CACHE_DIR", str(tmp_path / "cache"))
+    (tmp_path / "cache").mkdir()
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "gen_pow.py").write_text("X = " + "**".join(["2"] * 3000) + "\n")
+    (src / "gen_sum.py").write_text("T = " + " + ".join(["'s'"] * 3000) + "\n")
+    (src / "app.py").write_text("import pickle\nobj = pickle.loads(b)\n")
+    result = run_scan(str(src))
+    assert [(f.file, f.rule_id) for f in result.findings if f.rule_id == "pickle-loads"] == [
+        ("app.py", "pickle-loads")
+    ]
