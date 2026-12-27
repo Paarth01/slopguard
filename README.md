@@ -115,14 +115,14 @@ Summary: critical=1, high=4, medium=3, info=1
 
 ### Configuration
 
-Settings are command-line flags (`--fail-on`, `--exclude`, `--report`, `--judge`, `--intent`) and, for the Action, its inputs (`path`, `fail-on`, which defaults to `high`, and `exclude`). Two environment variables are read:
+Settings are command-line flags (`--fail-on`, `--exclude`, `--report`, `--judge`, `--intent`) and, for the Action, its inputs (`path`, `fail-on`, which defaults to `high`, and `exclude`). Two environment variables can be set:
 
 | Variable | Used for |
 |---|---|
 | `SLOPGUARD_CACHE_DIR` | Where the registry-lookup cache (`.slopguard_cache.json`) is kept. Default: the current directory; the Docker image sets `/var/cache/slopguard` |
 | `GITHUB_TOKEN` | Lets the Action post or update its PR comment |
 
-There is no config file.
+To find the pull request, the Action also reads `GITHUB_EVENT_PATH` and `GITHUB_REPOSITORY`, which GitHub Actions sets itself. There is no config file.
 
 ### As a GitHub Action
 
