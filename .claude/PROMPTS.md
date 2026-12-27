@@ -1,6 +1,6 @@
 # Starter prompts for Claude Code
 
-Copy these in order into Claude Code, one at a time, letting each finish (and its tests pass) before moving to the next. Claude Code will already have `CLAUDE.md`, `ARCHITECTURE.md`, and `ROADMAP.md` as context if they're in the repo root.
+Copy these in order into Claude Code, one at a time, letting each finish (and its tests pass) before moving to the next. Claude Code loads `.claude/CLAUDE.md` automatically; the first prompt has it read `ARCHITECTURE.md` and `ROADMAP.md` from the repo root.
 
 ---
 
