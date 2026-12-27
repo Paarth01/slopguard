@@ -48,7 +48,7 @@ This project reuses architecture patterns and, where sensible, actual code/model
 - Python: `black` + `ruff`, type hints everywhere, `mypy` in CI
 - Commit style: Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`, `chore:`)
 - Every new feature ships with tests in the same PR — no exceptions, this mirrors the 34/34 discipline from the plagiarism detector
-- Config over hardcoding: severity thresholds, ruleset selection, and registry-lookup timeouts all live in `config.yaml`, not in code
+- Settings are CLI flags, Action inputs and environment variables (see "Configuration" in the README); there is no config file. Add a new knob in the same way, and only when something uses it
 - No network calls in unit tests — mock the PyPI/npm HTTP layer; keep a small set of `integration` tests (marked `@pytest.mark.integration`) that hit the real registries and are excluded from the default `pytest` run
 
 ## Current phase
